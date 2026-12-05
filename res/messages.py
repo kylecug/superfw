@@ -93,6 +93,7 @@ en_strings = [
   "MSG_SETT_CHTEN":  "Enable cheats",
   "MSG_SETT_FASTSD": "Fast ROM loading",
   "MSG_SETT_FASTEW": "EWRAM overclock",
+  "MSG_SETT_EMUWAIT": "Emulator ROM speed",
 
   "MSG_TOOLS0_SDRAM": "SDRAM memory test",
   "MSG_TOOLS1_SRAM":  "SRAM memory test",
@@ -168,6 +169,7 @@ en_strings = [
   "MSG_BACKUP_I":      "Keep the last N save files",
   "MSG_FASTSD_I":      "Use a fast ROM loading mechanism. Can result in crashes or incorrect reads in some devices",
   "MSG_FASTEW_I":      "Overclock EWRAM for some extra performance. Not available on NDS or GBA Micro",
+  "MSG_EMUWAIT_I":     "ROM wait states (N/S cycles) used by the emulators: lower is faster. If an emulator freezes or glitches, go back to 4/2",
   "MSG_INGAME_I":      "Show menu on combo key press",
   "MSG_PATCHE_I":      "Run PatchEngine to generate patches for this ROM",
   "MSG_PATCHRTC_I":    "Emulate an RTC clock (only on supported games). Press A to change time & date.",
