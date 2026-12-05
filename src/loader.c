@@ -608,7 +608,10 @@ unsigned load_extemu_rom(const char *fn, uint32_t fs, const t_emu_loader *ldinfo
   set_supercard_mode(MAPPED_SDRAM, false, false);
 
   ui_launch_hook();
-  REG_WAITCNT = 0x4000;   // Default timings + prefetch
+  // Default timings + prefetch. The emulators read the ROM data all the time, so the user can
+  // try faster ROM waitstates (N/S cycles: 4/2, 3/2, 2/2, 2/1), if the cart's SDRAM can take them.
+  static const uint16_t emu_waitcnt[4] = { 0x4000, 0x4004, 0x4008, 0x4018 };
+  REG_WAITCNT = emu_waitcnt[use_emuwait & 3];
   launch_reset(false, use_fastew);
 
   return 0;
