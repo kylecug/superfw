@@ -2,7 +2,7 @@
 VERSION_WORD := 0x00000017
 # Fork name and revision, shown after the upstream version (upstream 0.23 -> "0.23 Long v14"). Display only.
 CUSTOM_NAME := Long
-CUSTOM_VERSION := 16
+CUSTOM_VERSION := 17
 VERSION_SLUG_WORD := $(shell git rev-parse --short=8 HEAD || echo FFFFFFFF)
 
 PREFIX		:= arm-none-eabi-
@@ -67,8 +67,8 @@ endif
 ifeq ($(BUNDLE_OTHER_EMULATORS),1)
   GLOBAL_DEFINES += -DBUNDLE_OTHER_EMULATOR
   BIEMUFILES += emu/pocketnes_20130701.gba.comp \
-                emu/wasabigba_v0.2.4.gba.comp \
-                emu/NGPGBA_v0.5.7.gba.comp \
+                emu/wasabigba_v0.2.6.gba.comp \
+                emu/NGPGBA_v0.6.0.gba.comp \
                 emu/pceadvance-v7.5-scptch.gba.comp \
                 emu/smsadvance-v2.5-scptch.gba.comp
 endif

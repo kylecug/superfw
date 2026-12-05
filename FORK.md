@@ -1,7 +1,7 @@
 # SuperFW 中文增强分支（0.23.x）
 
 这是 [davidgfnet/superfw](https://github.com/davidgfnet/superfw)（Supercard 的开源固件）的一个分支，
-基于上游 **v0.23**，版本号显示为 **0.23 Long v16**（上游版本号不变，后面加的是本分支的名字 Long 和自己的版本号）。
+基于上游 **v0.23**，版本号显示为 **0.23 Long v17**（上游版本号不变，后面加的是本分支的名字 Long 和自己的版本号）。
 
 主要目标：中文使用更顺手（字体、菜单、金手指匹配），并把菜单操作整理得更统一。
 **目前只编译和使用 Supercard SuperChis 版本（`chis`）**，`sd` / `lite` 版本没有编译，也没有测试。
@@ -57,9 +57,17 @@
   - 只有 `.gba` / `.agb` 文件按游戏代码找封面，其他文件显示机型图。
   - 用 `tools/cover-convert.py` 把 GBARunner2 的封面包（`covers/A/2/A29J.bin`，256x192）转成 `.img`（64x64，64 色），
     文件头格式（`SFWA`）和 SuperFW Next 的封面一致：`python tools/cover-convert.py <covers目录> <输出目录>`，把输出目录复制成 SD 卡的 `/.superfw/art`。需要 Pillow。
+- **模拟器**：
+  - 内置的 WasabiGBA（Watara Supervision）升级到 0.2.6，NGPGBA（NGP / NGPC）升级到 0.6.0（文件头格式没变）。
+  - 新增 **WonderSwan** 支持（`.ws` / `.wsc` / `.pc2`）：用 [SwanGBA](https://github.com/FluBBaOfWard/SwanGBA)，目前**没有打包进固件**，
+    把 `SwanGBA.gba` 重命名为 `swangba.gba` 放进 SD 卡 `/.superfw/emulators/` 即可。不需要 BIOS（模拟器自带替代引导）。
+  - 试用中的更新版：把 `s8gba.gba`（S8GBA，新一代 Sega 8 位机模拟器，SMS / GG / SG-1000）或 `pocketnes.gba`（PocketNES 2020 版）放进同一个目录，
+    就会优先于内置版本使用；删掉文件就回到内置版本。
+  - 这些模拟器都是按 L+R 打开模拟器自己的菜单。
+
 - **操作音效**：界面页里选"静音 / 柔和 / 复古 / 清脆"，默认静音。移动、确认、返回、切换分页各有不同的短音；
   运行游戏前会自动关掉声音。
-- 信息页显示 `Version 0.23 Long v16`。名字和版本号在 `Makefile` 的 `CUSTOM_NAME` 和 `CUSTOM_VERSION`，只用于显示，不影响固件更新的版本判断。
+- 信息页显示 `Version 0.23 Long v17`。名字和版本号在 `Makefile` 的 `CUSTOM_NAME` 和 `CUSTOM_VERSION`，只用于显示，不影响固件更新的版本判断。
 
 ### 字体
 

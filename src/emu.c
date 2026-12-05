@@ -113,7 +113,11 @@ unsigned drsms_header_sms(uint8_t *buffer, const char *fn, unsigned fs) {
   return drsms_header(buffer, fn, fs, 0);
 }
 
+unsigned s8gba_header(uint8_t *buffer, const char *fn, unsigned fs);
+unsigned swangba_header(uint8_t *buffer, const char *fn, unsigned fs);
+
 const t_emu_loader sms_loaders[] = {
+  { "s8gba", s8gba_header },             // Newer emulator, tried first when it is in the SD card
   { "drsms", drsms_header_sms },
   { "smsadvance", smsadvance_header },
   { "vfs:SMSA", smsadvance_header },
@@ -121,6 +125,7 @@ const t_emu_loader sms_loaders[] = {
 };
 
 const t_emu_loader gg_loaders[] = {
+  { "s8gba", s8gba_header },
   { "drsms", drsms_header_gg },
   { "smsadvance", smsadvance_header },
   { "vfs:SMSA", smsadvance_header },
@@ -128,6 +133,7 @@ const t_emu_loader gg_loaders[] = {
 };
 
 const t_emu_loader sg_loaders[] = {
+  { "s8gba", s8gba_header },
   { "smsadvance", smsadvance_header },
   { "vfs:SMSA", smsadvance_header },
   { NULL, NULL },
@@ -186,6 +192,46 @@ unsigned ngpgba_header(uint8_t *buffer, const char *fn, unsigned fs) {
 
   return sizeof(hdr);
 }
+
+// FluBBa's emulators (NGPGBA, S8GBA, SwanGBA...) share the same 64 byte header: identifier,
+// ROM size, flags, undefined, "is BIOS" byte, 15 reserved bytes and the 32 byte title.
+static unsigned flubba_header(uint8_t *buffer, const char *fn, unsigned fs, uint32_t ident, uint32_t flags) {
+  t_ngpgba_header hdr;
+  const char *bname = file_basename(fn);
+
+  memset(&hdr, 0, sizeof(hdr));
+  memcpy(hdr.title, bname, sizeof(hdr.title) - 1);
+  hdr.romsize = fs;
+  hdr.ident = ident;
+  hdr.flags = flags;
+  memcpy32(buffer, &hdr, sizeof(hdr));
+
+  return sizeof(hdr);
+}
+
+// S8GBA (Sega 8 bit systems): same identifier as SMSAdvance. Flags: bit 2 = Game Gear, bit 3 = SG-1000.
+unsigned s8gba_header(uint8_t *buffer, const char *fn, unsigned fs) {
+  const char *ext = find_extension(fn);
+  uint32_t flags = 0;
+  if (ext && !strcasecmp(ext, "gg"))
+    flags = 0x04;
+  else if (ext && !strcasecmp(ext, "sg"))
+    flags = 0x08;
+  return flubba_header(buffer, fn, fs, 0x1A534D53, flags);   // SMS + 0x1A
+}
+
+// SwanGBA (WonderSwan): the color mode is detected from the ROM itself. Flags: bit 1 = PocketChallenge V2.
+unsigned swangba_header(uint8_t *buffer, const char *fn, unsigned fs) {
+  const char *ext = find_extension(fn);
+  const uint32_t flags = (ext && !strcasecmp(ext, "pc2")) ? 0x02 : 0;
+  return flubba_header(buffer, fn, fs, 0x1A535742, flags);   // BWS + 0x1A
+}
+
+const t_emu_loader ws_loaders[] = {
+  { "swangba", swangba_header },
+  { "vfs:SWAN", swangba_header },
+  { NULL, NULL },
+};
 
 const t_emu_loader ngc_loaders[] = {
   { "ngpgba", ngpgba_header },
@@ -249,6 +295,9 @@ const t_emu_platform emu_platforms[] = {
   {"ngp", ngc_loaders},
   {"ngc", ngc_loaders},
   {"pce", pce_loaders},
+  {"ws",  ws_loaders},
+  {"wsc", ws_loaders},
+  {"pc2", ws_loaders},
   {NULL, NULL},        // End marker!
 };
 

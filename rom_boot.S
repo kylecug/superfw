@@ -730,14 +730,14 @@ assets_start:
   .ascii "WASA"
   .word (wasabi_emu_end - wasabi_emu_start)
   wasabi_emu_start:
-    .incbin "emu/wasabigba_v0.2.4.gba.comp"
+    .incbin "emu/wasabigba_v0.2.6.gba.comp"
   wasabi_emu_end:
   .balign 4
 
   .ascii "NGPG"
   .word (ngpgba_emu_end - ngpgba_emu_start)
   ngpgba_emu_start:
-    .incbin "emu/NGPGBA_v0.5.7.gba.comp"
+    .incbin "emu/NGPGBA_v0.6.0.gba.comp"
   ngpgba_emu_end:
   .balign 4
 

@@ -6,10 +6,10 @@ PocketNES was downloaded as a binary from
 https://www.dwedit.org/gba/pocketnes.php
 
 WasabiGBA was downloaded as a binary from
-https://github.com/FluBBaOfWard/WasabiGBA/releases/tag/v0.2.4
+https://github.com/FluBBaOfWard/WasabiGBA/releases/tag/v0.2.6
 
 NGPGBA was downloaded as a binary from
-https://github.com/FluBBaOfWard/NGPGBA/releases/tag/v0.5.7
+https://github.com/FluBBaOfWard/NGPGBA/releases/tag/v0.6.0
 
 PCE-Advance was downloaded as binary from
 https://github.com/patters-match/pceadvance/releases/download/v7.5/PCEAdvance75SC.zip
