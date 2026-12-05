@@ -25,6 +25,9 @@ unsigned font_block_size();
 // Glyph rows (bit n = row n of the 16 row cell) that get drawn, lets callers clip text vertically.
 extern uint16_t font_row_mask;
 
+// Drops the cached glyph block lookups, call after replacing the font data in memory.
+void font_cache_flush(void);
+
 // Returns the number of unicode characters in an encoded utf-8 buffer.
 unsigned utf8_strlen(const char *s);
 

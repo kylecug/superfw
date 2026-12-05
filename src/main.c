@@ -196,17 +196,29 @@ static int main_gba() {
   menu_render(1);
   menu_flip();
 
+  // Frames are only drawn when something changes: after key presses and while animations run.
+  // An idle menu costs nothing (and the screen simply keeps showing the last frame).
+  bool redraw = false;
   unsigned prev_frame = frame_count;
   while (1) {
     uint16_t mkeys = get_keypress();
-    if (mkeys)
+    if (mkeys) {
       menu_keypress(mkeys);
+      redraw = true;
+    }
 
-    unsigned cframe = frame_count;
-    menu_render(frame_count - prev_frame);
+    const unsigned cframe = frame_count;
+    if (redraw || !menu_is_idle()) {
+      // Animations advance once per video frame, wait for the next one if it hasn't started yet.
+      if (!redraw && cframe == prev_frame)
+        continue;
 
-    wait_for_vblank();    // Avoid tearing.
-    menu_flip();
+      menu_render(cframe != prev_frame ? cframe - prev_frame : 1);
+      redraw = false;
+
+      wait_for_vblank();    // Avoid tearing.
+      menu_flip();
+    }
     prev_frame = cframe;
   }
 

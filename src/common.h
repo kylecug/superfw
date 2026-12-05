@@ -216,6 +216,7 @@ typedef struct {
 void menu_init(int);    // Initializes meny system (ie. loading resources)
 void menu_render(unsigned fcnt);     // Renders the menu to the backframe
 void menu_keypress(unsigned newkeys);   // Notifies key press
+bool menu_is_idle(void);  // True if the last frame is final (no animations running)
 void menu_flip();       // Swaps front and back buffer to show the last rendered frame.
 uint16_t get_keypress();
 

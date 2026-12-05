@@ -61,8 +61,71 @@ typedef struct {
 #define MISSING_CHAR    26   // "?" char, should find a better one though
 #define CHAR_SPACING     1
 
+// Last blocks that matched. Consecutive characters nearly always fall in the same block, and
+// walking the block tables means reading slow SDRAM, so we keep a couple of them in RAM.
+// A zeroed entry (chptr == NULL) is invalid, so no initialization is needed.
+typedef struct {
+  uint32_t start_char, end_char, flags;
+  const uint16_t *chptr;       // Start of the block data
+} t_blkcache;
+
+static t_blkcache blkcache[2];
+
+// Must be called whenever the font data in memory is replaced.
+void font_cache_flush(void) {
+  blkcache[0].chptr = NULL;
+  blkcache[1].chptr = NULL;
+}
+
+// Fills the render info for a character that belongs to the (cached) block.
+static void fill_chinfo(const t_blkcache *blk, uint32_t code, t_char_render_info *chinfo) {
+  const uint32_t code_offset = code - blk->start_char;
+  const uint16_t *chptr = blk->chptr;
+
+  if (blk->flags & FLAG_COMP) {
+    unsigned glyphs[3];
+    chinfo->char_width = 16;
+    chinfo->spacing_cols = 0;
+    chinfo->nchars = hangul_glyphs(code_offset, &glyphs[0], &glyphs[1], &glyphs[2]);
+    for (unsigned j = 0; j < chinfo->nchars; j++)
+      chinfo->data[j] = &chptr[16 * glyphs[j]];
+  } else if (blk->flags & FLAG_FW16) {
+    chinfo->char_width = 16;
+    chinfo->spacing_cols = 0;   // No spacing for fixed width chars.
+    chinfo->nchars = 1;
+    chinfo->data[0] = &chptr[16 * code_offset];
+  } else if (blk->flags & FLAG_FW12) {
+    chinfo->char_width = 12;
+    chinfo->spacing_cols = 0;   // The glyphs already include their own spacing.
+    chinfo->nchars = 1;
+    chinfo->data[0] = &chptr[12 * code_offset];
+  } else if (blk->flags & FLAG_FW10) {
+    chinfo->char_width = 10;
+    chinfo->spacing_cols = 0;   // The glyphs already include their own spacing.
+    chinfo->nchars = 1;
+    chinfo->data[0] = &chptr[10 * code_offset];
+  } else {
+    // Lookup the second index (contains widths and offsets)
+    uint16_t ientry = chptr[code_offset];
+    const uint16_t *chdata = &chptr[blk->end_char - blk->start_char + 1];
+
+    chinfo->char_width = (ientry >> 13) + 1;
+    chinfo->spacing_cols = CHAR_SPACING;
+    chinfo->nchars = 1;
+    chinfo->data[0] = &chdata[ientry & 0x1FFF];
+  }
+}
+
 // Looks up block info for a character code.
 static bool lookup_chptr(uint32_t code, t_char_render_info *chinfo) {
+  for (unsigned k = 0; k < 2; k++) {
+    const t_blkcache *blk = &blkcache[k];
+    if (blk->chptr && code >= blk->start_char && code <= blk->end_char) {
+      fill_chinfo(blk, code, chinfo);
+      return true;
+    }
+  }
+
   // Add here any font database pointers as you wish, they are looked up in order.
   // The font pack goes first: it has the glyphs (ASCII included) for the selected size.
   const void *font_dblist[] = {
@@ -79,44 +142,15 @@ static bool lookup_chptr(uint32_t code, t_char_render_info *chinfo) {
     for (unsigned i = 0; i < chdat->block_count; i++) {
       if (code >= chdat->charblks[i].start_char &&
           code <= chdat->charblks[i].end_char) {
-
-        // Get code offset, and pointer to the data region for the block.
-        uint32_t code_offset = code - chdat->charblks[i].start_char;
-        const uint16_t *chptr = (uint16_t*)&baseptr[chdat->charblks[i].block_off];
-
-        // Fill the render info struct
-        if (chdat->charblks[i].flags & FLAG_COMP) {
-          unsigned glyphs[3];
-          chinfo->char_width = 16;
-          chinfo->spacing_cols = 0;
-          chinfo->nchars = hangul_glyphs(code_offset, &glyphs[0], &glyphs[1], &glyphs[2]);
-          for (unsigned j = 0; j < chinfo->nchars; j++)
-            chinfo->data[j] = &chptr[16 * glyphs[j]];
-        } else if (chdat->charblks[i].flags & FLAG_FW16) {
-          chinfo->char_width = 16;
-          chinfo->spacing_cols = 0;   // No spacing for fixed width chars.
-          chinfo->nchars = 1;
-          chinfo->data[0] = &chptr[16 * code_offset];
-        } else if (chdat->charblks[i].flags & FLAG_FW12) {
-          chinfo->char_width = 12;
-          chinfo->spacing_cols = 0;   // The glyphs already include their own spacing.
-          chinfo->nchars = 1;
-          chinfo->data[0] = &chptr[12 * code_offset];
-        } else if (chdat->charblks[i].flags & FLAG_FW10) {
-          chinfo->char_width = 10;
-          chinfo->spacing_cols = 0;   // The glyphs already include their own spacing.
-          chinfo->nchars = 1;
-          chinfo->data[0] = &chptr[10 * code_offset];
-        } else {
-          // Lookup the second index (contains widths and offsets)
-          uint16_t ientry = chptr[code_offset];
-          const uint16_t *chdata = &chptr[chdat->charblks[i].end_char - chdat->charblks[i].start_char + 1];
-
-          chinfo->char_width = (ientry >> 13) + 1;
-          chinfo->spacing_cols = CHAR_SPACING;
-          chinfo->nchars = 1;
-          chinfo->data[0] = &chdata[ientry & 0x1FFF];
-        }
+        t_blkcache nb = {
+          chdat->charblks[i].start_char,
+          chdat->charblks[i].end_char,
+          chdat->charblks[i].flags,
+          (const uint16_t*)&baseptr[chdat->charblks[i].block_off],
+        };
+        blkcache[1] = blkcache[0];
+        blkcache[0] = nb;
+        fill_chinfo(&nb, code, chinfo);
         return true;
       }
     }
@@ -207,88 +241,88 @@ unsigned font_width_cap_space(const char *s, unsigned max_width, unsigned *outwi
   return bcnt;
 }
 
-static inline void vram_write(uint8_t *buffer, uint8_t value) {
-  uintptr_t dst = (uintptr_t)buffer;
-  if (dst & 1) {
-    volatile uint16_t *b16 = (uint16_t*)&buffer[-1];
-    *b16 = (value << 8) | (*b16 & 0xFF);
-  } else {
-    volatile uint16_t *b16 = (uint16_t*)buffer;
-    *b16 = value | (*b16 & 0xFF00);
+// Writes the two pixel columns (lo: even x, hi: odd x) of a glyph slice to the VRAM, one
+// halfword per row. VRAM can't do byte writes, so a single pixel needs a read-modify-write, but
+// two set pixels (or none) don't. Each bit of lo/hi is a row (bit 0 is the first one).
+static inline __attribute__((always_inline))
+void put_pair(volatile uint16_t *p, unsigned pitch16, unsigned lo, unsigned hi, unsigned c16) {
+  while (lo | hi) {
+    const unsigned s = (lo & 1) | ((hi & 1) << 1);
+    if (s == 3)
+      *p = c16;
+    else if (s == 1)
+      *p = (*p & 0xFF00) | (c16 & 0x00FF);
+    else if (s == 2)
+      *p = (*p & 0x00FF) | (c16 & 0xFF00);
+    lo >>= 1;
+    hi >>= 1;
+    p += pitch16;
   }
 }
 
-// Special GBA routine: handles VRAM byte writes correctly
-// Renders some text in a framebuffer (8bit indexed color)
-void draw_text_idx8_bus16_range(const char *s, uint8_t *buffer, unsigned skip, unsigned maxcols, unsigned pitch, uint8_t color) {
-  uint8_t *buf_max = &buffer[maxcols];
+// Renders text into an 8 bit framebuffer that sits behind a 16 bit bus (GBA VRAM).
+// The first "skip" columns of the text are dropped, and at most "maxcols" columns are drawn.
+// Columns are emitted in pairs that share a VRAM halfword.
+ARM_CODE IWRAM_CODE NOINLINE
+static void draw_text_core(const char *s, uint8_t *buffer, unsigned skip, unsigned maxcols,
+                           unsigned pitch, unsigned color) {
+  const unsigned c16 = color * 0x0101;
+  const unsigned p16 = pitch >> 1;
+  const unsigned rowmask = font_row_mask;
+
+  volatile uint16_t *dst;
+  unsigned lo = 0;
+  bool have_lo = false;       // The even column of the current halfword is waiting for its pair
+  if ((uintptr_t)buffer & 1) {
+    dst = (volatile uint16_t*)(buffer - 1);
+    have_lo = true;           // Starting at an odd pixel: the even column is empty
+  } else {
+    dst = (volatile uint16_t*)buffer;
+  }
+
+  #define EMIT_COLUMN(col) do {                           \
+      if (skip) { skip--; break; }                        \
+      if (!maxcols) goto done;                            \
+      maxcols--;                                          \
+      if (!have_lo) { lo = (col); have_lo = true; }       \
+      else { put_pair(dst, p16, lo, (col), c16); dst++; have_lo = false; } \
+    } while (0)
+
   while (*s) {
     t_char_render_info chinfo;
-    uint32_t code = utf8_decode(s);
+    const uint32_t code = utf8_decode(s);
     if (!lookup_chptr(code, &chinfo))
       lookup_chptr(MISSING_CHAR, &chinfo);
+    s += utf8_chlen(s);
 
-    unsigned ncols = chinfo.char_width;
-    unsigned totalcols = ncols + chinfo.spacing_cols;
-
-    if (skip && skip >= totalcols) {
+    const unsigned ncols = chinfo.char_width;
+    const unsigned totalcols = ncols + chinfo.spacing_cols;
+    if (skip >= totalcols) {      // Entirely scrolled out
       skip -= totalcols;
-    } else {
-      for (unsigned i = 0; i < ncols; i++) {
-        if (buffer >= buf_max)
-          return;
-        if (skip) {
-          skip--;
-          continue;
-        }
-
-        uint16_t ch = chinfo.data[0][i];
-        for (unsigned c = 1; c < chinfo.nchars; c++)
-          ch |= chinfo.data[c][i];
-        ch &= font_row_mask;
-
-        #pragma GCC unroll 16
-        for (unsigned j = 0; j < 16; j++)
-          if (ch & (1 << j))
-            vram_write(&buffer[pitch * j], color);
-        buffer++;
-      }
-
-      // Add optional columns of empty space
-      unsigned space_skip = chinfo.spacing_cols >= skip ? chinfo.spacing_cols - skip :
-                                                          chinfo.spacing_cols;
-      buffer += space_skip;
+      continue;
     }
 
-    s += utf8_chlen(s);
-  }
-}
-
-ARM_CODE IWRAM_CODE NOINLINE
-void draw_text_idx8_bus16(const char *s, uint8_t *buffer, unsigned pitch, uint8_t color) {
-  while (*s) {
-    t_char_render_info chinfo;
-    uint32_t code = utf8_decode(s);
-    if (!lookup_chptr(code, &chinfo))
-      lookup_chptr(MISSING_CHAR, &chinfo);
-
-    unsigned ncols = chinfo.char_width;
     for (unsigned i = 0; i < ncols; i++) {
-      uint16_t ch = chinfo.data[0][i];
+      unsigned ch = chinfo.data[0][i];
       for (unsigned c = 1; c < chinfo.nchars; c++)
         ch |= chinfo.data[c][i];
-        ch &= font_row_mask;
-
-      #pragma GCC unroll 16
-      for (unsigned j = 0; j < 16; j++)
-        if (ch & (1 << j))
-          vram_write(&buffer[pitch * j + i], color);
+      EMIT_COLUMN(ch & rowmask);
     }
-
     // Add optional columns of empty space
-    buffer += ncols + chinfo.spacing_cols;
-
-    s += utf8_chlen(s);
+    for (unsigned i = 0; i < chinfo.spacing_cols; i++)
+      EMIT_COLUMN(0);
   }
+
+done:
+  #undef EMIT_COLUMN
+  if (have_lo)
+    put_pair(dst, p16, lo, 0, c16);
 }
 
+void draw_text_idx8_bus16_range(const char *s, uint8_t *buffer, unsigned skip, unsigned maxcols, unsigned pitch, uint8_t color) {
+  draw_text_core(s, buffer, skip, maxcols, pitch, color);
+}
+
+void draw_text_idx8_bus16(const char *s, uint8_t *buffer, unsigned pitch, uint8_t color) {
+  draw_text_core(s, buffer, 0, 0x7FFFFFFF, pitch, color);
+}

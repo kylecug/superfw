@@ -113,6 +113,9 @@ static t_list_layout lay = { 17, 14,  9, 144, 16, 144, 1 };
 typedef struct { int cur, tgt; } t_anim;
 
 static unsigned anim_frames = 1;                   // Frames since the last render (the animations advance by this)
+// Set while rendering whenever something still moves (animations, fades, scrolling text...): the
+// next frame has to be rendered even if no key is pressed. Otherwise the screen can stay as is.
+static bool render_busy = false;
 static int clip_y0 = 0, clip_y1 = SCREEN_HEIGHT;   // Vertical clip of fill_rect and the text helpers
 
 static void anim_snap(t_anim *a, int v) {
@@ -133,6 +136,8 @@ static void anim_step(t_anim *a) {
     else
       a->cur += (d * 5) / 16;
   }
+  if (a->cur != a->tgt)
+    render_busy = true;
 }
 
 // Masks the glyph rows that fall out of the clip rectangle (a glyph cell is 16 rows tall).
@@ -1429,6 +1434,7 @@ static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigne
   if (twidth <= maxw)
     draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
   else {
+    render_busy = true;      // The text keeps scrolling
     unsigned anim = *franim > ANIM_INITIAL_WAIT ? (*franim - ANIM_INITIAL_WAIT) >> 4 : 0;
 
     // Wrap around once the text end reaches the mid point aprox.
@@ -2721,6 +2727,7 @@ static void render_toast(volatile uint8_t *frame) {
     return;
   }
   toast_timer -= (int)anim_frames;
+  render_busy = true;
 
   int off = 0;      // Pixels below the final position (slides in and out)
   if (ui_anim) {
@@ -2747,6 +2754,8 @@ static void update_effects(void) {
     for (unsigned f = 0; f < anim_frames && dim_level != target; f++)
       dim_level += dim_level < target ? 1 : -1;
   }
+  if (dim_level != target)
+    render_busy = true;
   if (dim_level) {
     // BG2 (first target) blended with the black backdrop (second target) at EVA/16, only where the
     // window effects are enabled (outside of the windows). The semi-transparent selection bar
@@ -2763,6 +2772,7 @@ static void update_effects(void) {
 
   // Fade in when the menu starts
   if (fade_level) {
+    render_busy = true;      // One more frame after the last step, it sets the selection color
     fade_level = fade_level > anim_frames ? fade_level - anim_frames : 0;
     fade_apply(fade_level);
   }
@@ -2772,6 +2782,14 @@ static void update_effects(void) {
   }
   if (press_flash)
     press_flash = press_flash > anim_frames ? press_flash - anim_frames : 0;
+  if (press_flash)
+    render_busy = true;
+}
+
+// True when the last rendered frame is final: nothing is animating, so the screen only has to be
+// redrawn again after a key press (or any other change of the menu state).
+bool menu_is_idle(void) {
+  return !render_busy;
 }
 
 // Shows a "loading" message right away (for operations that block for a while).
@@ -2889,10 +2907,13 @@ static const struct {
 // previous rendered frame (for animations and similar stuff).
 void menu_render(unsigned fcnt) {
   anim_frames = fcnt > 6 ? 6 : fcnt;
+  render_busy = false;
   objnum = 0;
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
-  if (snd_cool)
+  if (snd_cool) {
     snd_cool = snd_cool > anim_frames ? snd_cool - anim_frames : 0;
+    render_busy = true;     // The cooldown counts rendered frames
+  }
 
   // Render the tab menu on top (rows 0..15), highlighting the selected option
   dma_memset16(&frame[0], dup8(FG_COLOR), SCREEN_WIDTH*16/2);
@@ -2979,6 +3000,7 @@ static void ui_font_init() {
     if (src)
       apunpack16((const uint8_t*)src, (uint8_t*)ROM_FONTBASE_U8);
     set_supercard_mode(MAPPED_SDRAM, true, true);
+    font_cache_flush();       // The glyph blocks moved
     if (src)
       lay = list_layout_10;
   }
