@@ -245,7 +245,6 @@ enum {
   SettVerifyNOR,
   #endif
   SettFastEWRAM,
-  SettEmuWait,
   SettSaveLoc,
   #ifdef SUPPORT_NORGAMES
   SettSaveLocNOR,
@@ -2263,7 +2262,7 @@ static const uint8_t set_groups[SetGrpCNT][10] = {
     #ifdef SUPPORT_NORGAMES
     SettVerifyNOR,
     #endif
-    SettFastEWRAM, SettEmuWait, SettCheatEn, 0xFF },
+    SettFastEWRAM, SettCheatEn, 0xFF },
   { SettSaveLoc,
     #ifdef SUPPORT_NORGAMES
     SettSaveLocNOR,
@@ -2331,13 +2330,6 @@ static int settings_row(unsigned idx, const char **label, const char **value, ch
     *label = msgs[lang_id][MSG_SETT_FASTEW];
     *value = msgs[lang_id][use_fastew ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED];
     break;
-  case SettEmuWait: {
-    static const char *const names[4] = { "4/2", "3/2", "3/1", "2/1" };
-    *label = msgs[lang_id][MSG_SETT_EMUWAIT];
-    npf_snprintf(vb, vbsz, "< %s >", names[use_emuwait & 3]);
-    *value = vb;
-    break;
-  }
   case SettSaveLoc:
     *label = msgs[lang_id][MSG_SETT_SAVET];
     if (save_path_default == SaveRomName)
@@ -2477,7 +2469,6 @@ static const char *settings_help(char *tmp, unsigned tmpsz) {
                       sel == SettSaveBkp  ? MSG_BACKUP_I :
                       sel == SettFastSD   ? MSG_FASTSD_I :
                       sel == SettFastEWRAM? MSG_FASTEW_I :
-                      sel == SettEmuWait  ? MSG_EMUWAIT_I :
                       sel == DefsPatchEng ? MSG_PATCH_TYPE_I0 + patcher_default :
                       sel == DefsLoadPol  ? MSG_DEF_LOADP_I0 + (autoload_default ^ 1) :
                       sel == DefsSavePol  ? MSG_DEF_SAVEP_I0 + (autosave_default ^ 1) :
@@ -4327,8 +4318,6 @@ static void keypress_menu_settings(unsigned newkeys) {
       lang_id = (lang_id + LANG_COUNT - 1) % LANG_COUNT;
     else if (smenu.set.selector == SettUiSound)
       ui_sound = (ui_sound + 3) % 4;
-    else if (smenu.set.selector == SettEmuWait)
-      use_emuwait = (use_emuwait + 3) % 4;
   }
   if (newkeys & KEY_BUTTRIGHT) {
     if (smenu.set.selector == SettUiTheme)
@@ -4339,8 +4328,6 @@ static void keypress_menu_settings(unsigned newkeys) {
       lang_id = (lang_id + 1) % LANG_COUNT;
     else if (smenu.set.selector == SettUiSound)
       ui_sound = (ui_sound + 1) % 4;
-    else if (smenu.set.selector == SettEmuWait)
-      use_emuwait = (use_emuwait + 1) % 4;
   }
   if (newkeys & (KEY_BUTTLEFT | KEY_BUTTRIGHT)) {
     if (smenu.set.selector == SettUiHid) {

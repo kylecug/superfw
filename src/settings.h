@@ -84,7 +84,6 @@ extern t_patch_policy patcher_default;
 extern uint8_t boot_bios_splash;
 extern uint8_t use_slowld;
 extern uint8_t use_fastew;
-extern uint8_t use_emuwait;     // 0..3: ROM waitstates for the emulators (4/2, 3/2, 3/1, 2/1)
 extern uint8_t use_verify_nor;
 extern uint8_t save_path_default;
 extern uint8_t save_path_nor_default;
