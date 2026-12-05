@@ -1652,6 +1652,7 @@ static struct {
   bool isfile;       // The selection is a file (size is valid)
   bool hascode;      // It is a GBA ROM: game code and save type are valid
   char code[5];
+  char label[6];     // Type of the file (shown if there is no picture at all)
   int8_t save;       // Save type (-1: unknown)
   uint8_t w, h;
   uint32_t size;
@@ -1702,15 +1703,18 @@ static void art_draw(volatile uint8_t *frame, unsigned key) {
   const int bx = SCREEN_WIDTH - ART_BOX - 2;
   const int by = LIST_Y0 + 2;
   round_box(frame, bx, bx + ART_BOX, by, by + ART_BOX, FG_COLOR, BG_COLOR);
-  if (!art.resolved || art.key != key)
-    return;
 
+  // The picture of the previous selection stays until the new one is found (never an empty panel)
   if (art.loaded) {
     const int ox = bx + 4 + (((ART_MAX_W - art.w) / 2) & ~1);
     const int oy = by + 4 + (ART_MAX_H - art.h) / 2;
     for (unsigned r = 0; r < art.h; r++)
       dma_memcpy16(&frame[(oy + r) * SCREEN_WIDTH + ox], &art_pix[r * art.w], art.w / 2);
   }
+  if (!art.resolved || art.key != key)
+    return;
+  if (!art.loaded)
+    draw_central_text(art.label, frame, bx + ART_BOX / 2, by + ART_BOX / 2 - 8);
 
   // Some information about the game below the picture: size, game code, save type
   if (art.isfile) {
@@ -2962,12 +2966,8 @@ static bool art_read_header(const char *path, char *code, uint8_t *ver, uint32_t
   return art_code_valid(code);
 }
 
-// Loads the picture of a game code into art_pix and the palette. False if there is none.
-static bool art_load_file(const char *code) {
-  char path[48];
-  npf_snprintf(path, sizeof(path), SUPERFW_DIR "/art/%c/%c/%c%c%c%c.img",
-               code[0], code[1], code[0], code[1], code[2], code[3]);
-
+// Loads a picture (.img file) into art_pix and the palette. False if it can't be used.
+static bool art_load_path(const char *path) {
   FIL fd;
   if (FR_OK != f_open(&fd, path, FA_READ))
     return false;
@@ -2977,6 +2977,7 @@ static bool art_load_file(const char *code) {
   UINT rd = 0;
   bool ok = FR_OK == f_read(&fd, hdr, sizeof(hdr), &rd) && rd == sizeof(hdr) && hdr[0] == 0x41574653;   // "SFWA"
   const unsigned w = hdr[1] & 0xFFFF, h = hdr[1] >> 16, n = hdr[2] & 0xFFFF;
+  const bool transp = (hdr[2] >> 16) & 1;     // Palette index 0 is see-through
   ok = ok && w >= 2 && w <= ART_MAX_W && !(w & 1) && h >= 1 && h <= ART_MAX_H && n >= 1 && n <= ART_MAX_W;
   ok = ok && FR_OK == f_read(&fd, palbuf, n * 2, &rd) && rd == n * 2;
   ok = ok && FR_OK == f_read(&fd, art_pix, w * h, &rd) && rd == w * h;
@@ -2985,12 +2986,48 @@ static bool art_load_file(const char *code) {
     return false;
 
   for (unsigned i = 0; i < w * h; i++)
-    art_pix[i] += ART_PAL_BASE;
+    art_pix[i] = (transp && !art_pix[i]) ? BG_COLOR : art_pix[i] + ART_PAL_BASE;
   for (unsigned i = 0; i < n; i++)
     MEM_PALETTE[ART_PAL_BASE + i] = ((const uint16_t*)palbuf)[i];
   art.w = w;
   art.h = h;
   return true;
+}
+
+// The cover of a game code.
+static bool art_load_file(const char *code) {
+  char path[48];
+  npf_snprintf(path, sizeof(path), SUPERFW_DIR "/art/%c/%c/%c%c%c%c.img",
+               code[0], code[1], code[0], code[1], code[2], code[3]);
+  return art_load_path(path);
+}
+
+// What to show when there is no cover: a picture of the console of the file type (see
+// tools/system-art.py), icons for saves, firmware, other files and folders. Always sets a text
+// label, which gets drawn if the picture is missing too (so the panel is never empty).
+static void art_load_fallback(const char *fname, bool isdir) {
+  static const struct { const char *ext; const char *sys; } types[] = {
+    {"gba", "gba"}, {"agb", "gba"}, {"gb", "gb"}, {"gbc", "gbc"}, {"nes", "nes"}, {"sms", "sms"},
+    {"gg", "gg"}, {"sg", "sg"}, {"sv", "sv"}, {"ngp", "ngp"}, {"ngc", "ngc"}, {"pce", "pce"},
+    {"ws", "ws"}, {"wsc", "wsc"}, {"sav", "sav"}, {"fw", "fw"},
+  };
+  const char *ext = isdir ? NULL : find_extension(fname);
+  const char *sys = isdir ? "dir" : "file";
+  if (ext)
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+      if (!strcasecmp(types[i].ext, ext))
+        sys = types[i].sys;
+
+  // Label: the extension in capitals (or FILE / DIR)
+  const char *lbl = isdir ? "DIR" : (ext && strlen(ext) <= 5) ? ext : "FILE";
+  unsigned i = 0;
+  for (; lbl[i] && i < sizeof(art.label) - 1; i++)
+    art.label[i] = (lbl[i] >= 'a' && lbl[i] <= 'z') ? lbl[i] - 32 : lbl[i];
+  art.label[i] = 0;
+
+  char path[48];
+  npf_snprintf(path, sizeof(path), SUPERFW_DIR "/art/sys/%s.img", sys);
+  art.loaded = art_load_path(path);
 }
 
 // Looks up the save type of a game in the patch database.
@@ -3003,11 +3040,12 @@ static int art_save_type(const char *code, uint8_t ver) {
   return found ? pt.save_mode : -1;
 }
 
-// Looks up the information and cover of the selected entry of the current list.
+// Looks up the information and picture of the selected entry of the current list.
 static void art_lookup(void) {
   art.loaded = art.isfile = art.hascode = false;
   art.save = -1;
   art.size = 0;
+  art.label[0] = 0;
 
   switch (smenu.menu_tab) {
   case MENUTAB_RECENT: {
@@ -3015,18 +3053,22 @@ static void art_lookup(void) {
     if (sel < 0 || sel >= (int)smenu.recent.maxentries)
       return;
     const t_rentry *e = &sdr_state->rentries[sel];
+    art.isfile = true;
     #ifdef SUPPORT_NORGAMES
-    if (e->flags & FLAG_RECENT_NOR)
+    if (e->flags & FLAG_RECENT_NOR) {      // (a game in the NOR flash, no file to read)
+      art_load_fallback("x.gba", false);
       return;
+    }
     #endif
     uint8_t ver;
-    art.isfile = true;
     if (art_read_header(e->fpath, art.code, &ver, &art.size)) {
       art.code[4] = 0;
       art.hascode = true;
       art.save = art_save_type(art.code, ver);
       art.loaded = art_load_file(art.code);
     }
+    if (!art.loaded)
+      art_load_fallback(e->fpath, false);
     return;
   }
   case MENUTAB_ROMBROWSE: {
@@ -3034,8 +3076,10 @@ static void art_lookup(void) {
     if (sel < 0 || sel >= (int)smenu.browser.dispentries)
       return;
     const t_centry *e = sdr_state->filefilter[sel];
-    if (e->attr & AM_DIR)
+    if (e->attr & AM_DIR) {
+      art_load_fallback(e->fname, true);
       return;
+    }
     art.isfile = true;
     art.size = e->filesize;
     char path[MAX_FN_LEN * 2];
@@ -3048,6 +3092,8 @@ static void art_lookup(void) {
       art.save = art_save_type(art.code, ver);
       art.loaded = art_load_file(art.code);
     }
+    if (!art.loaded)
+      art_load_fallback(e->fname, false);
     return;
   }
   #ifdef SUPPORT_NORGAMES
@@ -3065,6 +3111,8 @@ static void art_lookup(void) {
       art.save = GET_GATTR_SAVEM(e->gattrs);
       art.loaded = art_load_file(art.code);
     }
+    if (!art.loaded)
+      art_load_fallback("x.gba", false);
     return;
   }
   #endif

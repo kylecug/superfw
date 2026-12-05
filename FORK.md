@@ -1,7 +1,7 @@
 # SuperFW 中文增强分支（0.23.x）
 
 这是 [davidgfnet/superfw](https://github.com/davidgfnet/superfw)（Supercard 的开源固件）的一个分支，
-基于上游 **v0.23**，版本号显示为 **0.23 Long v15**（上游版本号不变，后面加的是本分支的名字 Long 和自己的版本号）。
+基于上游 **v0.23**，版本号显示为 **0.23 Long v16**（上游版本号不变，后面加的是本分支的名字 Long 和自己的版本号）。
 
 主要目标：中文使用更顺手（字体、菜单、金手指匹配），并把菜单操作整理得更统一。
 **目前只编译和使用 Supercard SuperChis 版本（`chis`）**，`sd` / `lite` 版本没有编译，也没有测试。
@@ -51,12 +51,15 @@
   - **开关打开时封面区一直保留**（找不到封面时框里是空的），上下翻动时列表不会跳来跳去；关闭开关则列表占满整个宽度。
   - 封面下面显示选中文件的**大小（右边是发行地区，如 JPN/USA/EUR，取自游戏代码最后一位）、游戏代码（ID）、存档类型**（存档类型来自补丁库，查不到显示 `?`），所以文件列表里每个文件后面的大小不再显示。
   - 光标停住约 0.1 秒（`ART_DELAY_FRAMES`）后才读取：读 SD 卡会让菜单卡一下，边滚动边读会让滚动一顿一顿的。
-  - 只支持 `.gba` / `.agb` 文件；最近列表里从 NOR 运行的游戏暂不显示封面。
+  - **封面区不会空着**：GBA 游戏没有封面时显示一台 GBA 掌机的图；其他文件按类型显示对应机器（GB、GBC、NES、SMS、GG、SG-1000、Supervision、NGP/NGC、PC Engine、WonderSwan），
+    `.sav` 显示软盘图，`.fw` 显示闪存芯片图，其他文件显示文档图，文件夹显示文件夹图。这些图放在 `/.superfw/art/sys/<类型>.img`（透明背景，会跟着主题底色）；
+    图片也不存在时，框里显示扩展名文字。移动光标时，旧图保持到新的找到为止。
+  - 只有 `.gba` / `.agb` 文件按游戏代码找封面，其他文件显示机型图。
   - 用 `tools/cover-convert.py` 把 GBARunner2 的封面包（`covers/A/2/A29J.bin`，256x192）转成 `.img`（64x64，64 色），
     文件头格式（`SFWA`）和 SuperFW Next 的封面一致：`python tools/cover-convert.py <covers目录> <输出目录>`，把输出目录复制成 SD 卡的 `/.superfw/art`。需要 Pillow。
 - **操作音效**：界面页里选"静音 / 柔和 / 复古 / 清脆"，默认静音。移动、确认、返回、切换分页各有不同的短音；
   运行游戏前会自动关掉声音。
-- 信息页显示 `Version 0.23 Long v15`。名字和版本号在 `Makefile` 的 `CUSTOM_NAME` 和 `CUSTOM_VERSION`，只用于显示，不影响固件更新的版本判断。
+- 信息页显示 `Version 0.23 Long v16`。名字和版本号在 `Makefile` 的 `CUSTOM_NAME` 和 `CUSTOM_VERSION`，只用于显示，不影响固件更新的版本判断。
 
 ### 字体
 
