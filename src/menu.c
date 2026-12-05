@@ -1409,6 +1409,11 @@ static inline void render_icon(unsigned x, unsigned y, unsigned iconn) {
   fobjs[objnum++] = (t_oamobj){x, y, 8*iconn };
 }
 
+// Selection bar of the option pages of the pop-ups (L/R switch pages), 18 pixels per option.
+static void popup_selbar(volatile uint8_t *frame, unsigned selector) {
+  round_fill(frame, 8, 43 + selector * 18, 224, 18, SEL_COLOR, false);
+}
+
 static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
   fobjs[objnum++] = (t_oamobj){x, y | 0x0400, 8*iconn };
 }
@@ -1642,16 +1647,25 @@ typedef void (*t_row_fn)(volatile uint8_t *frame, int idx, int top, bool sel, bo
 // Lives in the EWRAM image (IWRAM is full): the linker script puts the .ewram section there.
 static uint8_t art_pix[ART_MAX_W * ART_MAX_H] __attribute__((aligned(4), section(".ewram")));
 static struct {
-  bool layout;       // The list leaves room for the panel
   bool loaded;       // art_pix holds the picture of the selection "key"
-  bool resolved;     // The selection "key" was looked up already
+  bool resolved;     // The selection "key" was looked up already (info is valid)
+  bool isfile;       // The selection is a file (size is valid)
+  bool hascode;      // It is a GBA ROM: game code and save type are valid
+  char code[5];
+  int8_t save;       // Save type (-1: unknown)
   uint8_t w, h;
+  uint32_t size;
   unsigned key;
   unsigned since;    // frame_count when the selection changed
 } art;
 
+// Frames the cursor has to rest on an entry before its cover is looked up (reading the card
+// blocks the menu for a moment, doing it while scrolling would make the scrolling stutter).
+#define ART_DELAY_FRAMES    6
+
+// While the cover setting is on the panel is always there (so the list does not jump around)
 static inline unsigned art_panel_w(void) {
-  return (ui_art && art.layout) ? ART_PANEL_W : 0;
+  return ui_art ? ART_PANEL_W : 0;
 }
 
 static inline unsigned art_make_key(unsigned tab, int idx) {
@@ -1662,11 +1676,34 @@ static void art_draw(volatile uint8_t *frame, unsigned key) {
   const int bx = SCREEN_WIDTH - ART_BOX - 2;
   const int by = LIST_Y0 + 2;
   round_box(frame, bx, bx + ART_BOX, by, by + ART_BOX, FG_COLOR, BG_COLOR);
-  if (art.loaded && art.key == key) {
+  if (!art.resolved || art.key != key)
+    return;
+
+  if (art.loaded) {
     const int ox = bx + 4 + (((ART_MAX_W - art.w) / 2) & ~1);
     const int oy = by + 4 + (ART_MAX_H - art.h) / 2;
     for (unsigned r = 0; r < art.h; r++)
       dma_memcpy16(&frame[(oy + r) * SCREEN_WIDTH + ox], &art_pix[r * art.w], art.w / 2);
+  }
+
+  // Some information about the game below the picture: size, game code, save type
+  if (art.isfile) {
+    char tmp[24];
+    int y = by + ART_BOX + 2;
+    human_size(tmp, sizeof(tmp), art.size);
+    draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2);
+    if (art.hascode) {
+      y += LIST_ROWH;
+      npf_snprintf(tmp, sizeof(tmp), "ID %s", art.code);
+      draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2);
+      y += LIST_ROWH;
+      static const uint16_t stype[] = {
+        MSG_SAVETYPE_NONE, MSG_SAVETYPE_SRAM, MSG_SAVETYPE_EEPROM,
+        MSG_SAVETYPE_EEPROM, MSG_SAVETYPE_FLASH, MSG_SAVETYPE_FLASH,
+      };
+      draw_text_ovf(art.save >= 0 && art.save < 6 ? msgs[lang_id][stype[art.save]] : "?",
+                    frame, bx + 2, y, ART_BOX - 2);
+    }
   }
 }
 
@@ -1759,7 +1796,7 @@ static void browser_row(volatile uint8_t *frame, int idx, int top, bool sel, boo
   if (inside)
     render_icon(2, ty, iconidx);
 
-  if (!(e->attr & AM_DIR)) {
+  if (!(e->attr & AM_DIR) && !art_panel_w()) {      // (the panel shows the size)
     human_size(szstr, sizeof(szstr), e->filesize);
     draw_rightj_text(szstr, frame, SCREEN_WIDTH - 2 - sbw, ty);
   }
@@ -1778,9 +1815,11 @@ static void nor_row(volatile uint8_t *frame, int idx, int top, bool sel, bool in
   if (inside)
     render_icon(2, ty, ICON_GBACART);
 
-  char szstr[16];
-  human_size(szstr, sizeof(szstr), e->numblks * NOR_BLOCK_SIZE);
-  draw_rightj_text(szstr, frame, SCREEN_WIDTH - 2 - sbw, ty);
+  char szstr[16] = {0};
+  if (!art_panel_w()) {
+    human_size(szstr, sizeof(szstr), e->numblks * NOR_BLOCK_SIZE);
+    draw_rightj_text(szstr, frame, SCREEN_WIDTH - 2 - sbw, ty);
+  }
 
   const char *romname = &e->game_name[e->bnoffset];
   if (sel)
@@ -2020,6 +2059,8 @@ void render_gba_load_popup(volatile uint8_t *frame) {
   const t_load_gba_info *info = &spop.p.load.i;
   const t_patch *p = get_game_patch(info);
   const char *ht = NULL;
+  if (spop.submenu != GbaLoadPopInfo)
+    popup_selbar(frame, spop.selector);
   switch (spop.submenu) {
   case GbaLoadPopInfo:
     render_gbarom_info(frame, info->romfn, is_superfw(&info->romh), info->gcode,
@@ -2043,13 +2084,6 @@ void render_gba_load_popup(volatile uint8_t *frame) {
       draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
   }
 
-  if (spop.submenu != GbaLoadPopInfo) {
-    const unsigned offy = 43;
-    for (unsigned i = 8; i < 232; i += 16) {
-      render_icon_trans(i, offy + 0 + spop.selector * 18, 63);
-      render_icon_trans(i, offy + 2 + spop.selector * 18, 63);
-    }
-  }
 }
 
 void render_filemgr(volatile uint8_t *frame) {
@@ -2091,6 +2125,7 @@ void render_gba_norwrite(volatile uint8_t *frame) {
                        info->gcode, info->romh.version, p ? p->save_mode : -1);
     draw_central_text(msgs[lang_id][MSG_NOR_WRITE], frame, 120, 134);
   } else {
+    popup_selbar(frame, spop.selector);
     const char *ht = render_gbarom_patching(frame, &spop.p.norwr.i, spop.selector);
     if (ht) {
       unsigned twidth = font_width(ht);
@@ -2098,11 +2133,6 @@ void render_gba_norwrite(volatile uint8_t *frame) {
         draw_text_ovf_rotate(ht, frame, 10, 137, SCREEN_WIDTH - 20, &spop.anim);
       else
         draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
-    }
-    const unsigned offy = 43;
-    for (unsigned i = 8; i < 232; i += 16) {
-      render_icon_trans(i, offy + 0 + spop.selector * 18, 63);
-      render_icon_trans(i, offy + 2 + spop.selector * 18, 63);
     }
   }
 }
@@ -2123,6 +2153,7 @@ void render_gba_norload(volatile uint8_t *frame) {
     draw_central_text(msgs[lang_id][MSG_NOR_LAUNCH], frame, 120, 134);
   } else {
     bool rtc_patching = e->gattrs & GATTR_RTC;
+    popup_selbar(frame, spop.selector);
     const char *ht = render_gbarom_loading(frame, &spop.p.norld.l, rtc_patching, spop.selector);
     if (ht) {
       unsigned twidth = font_width(ht);
@@ -2130,11 +2161,6 @@ void render_gba_norload(volatile uint8_t *frame) {
         draw_text_ovf_rotate(ht, frame, 10, 137, SCREEN_WIDTH - 20, &spop.anim);
       else
         draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
-    }
-    const unsigned offy = 43;
-    for (unsigned i = 8; i < 232; i += 16) {
-      render_icon_trans(i, offy + 0 + spop.selector * 18, 63);
-      render_icon_trans(i, offy + 2 + spop.selector * 18, 63);
     }
   }
 }
@@ -2883,8 +2909,8 @@ static bool art_code_valid(const char *c) {
   return true;
 }
 
-// Reads the game code from the header of a ROM file.
-static bool art_read_gamecode(const char *path, char *code) {
+// Reads the game code, version and size of a ROM file (from its header).
+static bool art_read_header(const char *path, char *code, uint8_t *ver, uint32_t *size) {
   const char *ext = find_extension(path);
   if (!ext || (strcasecmp(ext, "gba") && strcasecmp(ext, "agb")))
     return false;
@@ -2892,14 +2918,16 @@ static bool art_read_gamecode(const char *path, char *code) {
   FIL fd;
   if (FR_OK != f_open(&fd, path, FA_READ))
     return false;
-  uint32_t hdr[0xB0 / 4];
+  uint32_t hdr[0xC0 / 4];
   UINT rd = 0;
   const bool ok = FR_OK == f_read(&fd, hdr, sizeof(hdr), &rd) && rd == sizeof(hdr);
+  *size = f_size(&fd);
   f_close(&fd);
   if (!ok)
     return false;
 
   memcpy(code, &((const uint8_t*)hdr)[0xAC], 4);
+  *ver = ((const uint8_t*)hdr)[0xBC];
   return art_code_valid(code);
 }
 
@@ -2934,44 +2962,82 @@ static bool art_load_file(const char *code) {
   return true;
 }
 
-// Finds the cover of the selected entry of the current list.
-static bool art_lookup(void) {
-  char code[4];
+// Looks up the save type of a game in the patch database.
+static int art_save_type(const char *code, uint8_t ver) {
+  const uint8_t gc[5] = { (uint8_t)code[0], (uint8_t)code[1], (uint8_t)code[2], (uint8_t)code[3], ver };
+  t_patch pt;
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+  const bool found = patchmem_lookup(gc, (uint8_t*)ROM_PATCHDB_U8, &pt);
+  set_supercard_mode(MAPPED_SDRAM, true, true);
+  return found ? pt.save_mode : -1;
+}
+
+// Looks up the information and cover of the selected entry of the current list.
+static void art_lookup(void) {
+  art.loaded = art.isfile = art.hascode = false;
+  art.save = -1;
+  art.size = 0;
+
   switch (smenu.menu_tab) {
   case MENUTAB_RECENT: {
     const int sel = smenu.recent.selector;
     if (sel < 0 || sel >= (int)smenu.recent.maxentries)
-      return false;
+      return;
     const t_rentry *e = &sdr_state->rentries[sel];
     #ifdef SUPPORT_NORGAMES
     if (e->flags & FLAG_RECENT_NOR)
-      return false;
+      return;
     #endif
-    return art_read_gamecode(e->fpath, code) && art_load_file(code);
+    uint8_t ver;
+    art.isfile = true;
+    if (art_read_header(e->fpath, art.code, &ver, &art.size)) {
+      art.code[4] = 0;
+      art.hascode = true;
+      art.save = art_save_type(art.code, ver);
+      art.loaded = art_load_file(art.code);
+    }
+    return;
   }
   case MENUTAB_ROMBROWSE: {
     const int sel = smenu.browser.selector;
     if (sel < 0 || sel >= (int)smenu.browser.dispentries)
-      return false;
+      return;
     const t_centry *e = sdr_state->filefilter[sel];
     if (e->attr & AM_DIR)
-      return false;
+      return;
+    art.isfile = true;
+    art.size = e->filesize;
     char path[MAX_FN_LEN * 2];
     npf_snprintf(path, sizeof(path), "%s%s", smenu.browser.cpath, e->fname);
-    return art_read_gamecode(path, code) && art_load_file(code);
+    uint8_t ver;
+    uint32_t sz;
+    if (art_read_header(path, art.code, &ver, &sz)) {
+      art.code[4] = 0;
+      art.hascode = true;
+      art.save = art_save_type(art.code, ver);
+      art.loaded = art_load_file(art.code);
+    }
+    return;
   }
   #ifdef SUPPORT_NORGAMES
   case MENUTAB_NORBROWSE: {
     const int sel = smenu.fbrowser.selector;
     if (sel < 0 || sel >= (int)smenu.fbrowser.maxentries)
-      return false;
-    const uint32_t gc = sdr_state->nordata.games[sel].gamecode;
-    memcpy(code, &gc, 4);
-    return art_code_valid(code) && art_load_file(code);
+      return;
+    const t_flash_game_entry *e = &sdr_state->nordata.games[sel];
+    art.isfile = true;
+    art.size = e->numblks * NOR_BLOCK_SIZE;
+    memcpy(art.code, &e->gamecode, 4);
+    art.code[4] = 0;
+    if (art_code_valid(art.code)) {
+      art.hascode = true;
+      art.save = GET_GATTR_SAVEM(e->gattrs);
+      art.loaded = art_load_file(art.code);
+    }
+    return;
   }
   #endif
   }
-  return false;
 }
 
 static bool art_tab_selection(unsigned *key) {
@@ -2985,8 +3051,9 @@ static bool art_tab_selection(unsigned *key) {
   return false;
 }
 
-// Runs from the main loop between frames. Looks up the cover once the cursor rests (a few frames
-// after the last move). Returns true when the screen has to be redrawn.
+// Runs from the main loop between frames. Looks up the information and cover of the selected
+// entry once the cursor rests (a few frames after the last move). Returns true when the screen
+// has to be redrawn.
 bool menu_background(void) {
   if (!menu_ready || !ui_art)
     return false;
@@ -2999,19 +3066,16 @@ bool menu_background(void) {
 
   if (key != art.key) {
     art.key = key;
-    art.loaded = false;
     art.resolved = false;
     art.since = frame_count;
     return false;
   }
-  if (art.resolved || frame_count - art.since < 6)
+  if (art.resolved || frame_count - art.since < ART_DELAY_FRAMES)
     return false;
 
+  art_lookup();
   art.resolved = true;
-  art.loaded = art_lookup();
-  const bool relayout = art.layout != art.loaded;
-  art.layout = art.loaded;
-  return relayout || art.loaded;
+  return true;
 }
 
 // Shows a "loading" message right away (for operations that block for a while).
@@ -4448,8 +4512,18 @@ static void menu_keypress_inner(unsigned newkeys) {
 
     if (newkeys & (KEY_BUTTL | KEY_BUTTR | KEY_BUTTUP | KEY_BUTTDOWN))
       smenu.anim_state = 0;
-    if ((newkeys & KEY_BUTTA) && !spop.pop_num)
-      press_flash = 7;
+    if ((newkeys & KEY_BUTTA) && !spop.pop_num) {
+      // Show the flash right away: what A starts (reading the file, opening a folder) blocks the
+      // menu for a while, so a flash that waited for the next frame would never be seen.
+      if (ui_anim && menu_ready) {
+        press_flash = 7;
+        menu_render(1);
+        menu_flip();
+        const unsigned f0 = frame_count;
+        while (frame_count - f0 < 4);
+        press_flash = 0;
+      }
+    }
 
     const t_mkeyupd_fn keyfns[] = {
       keypress_menu_recent,
