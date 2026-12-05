@@ -83,7 +83,8 @@ CFLAGS=-O2 -ggdb \
        -DVERSION_WORD="$(VERSION_WORD)" \
        -DVERSION_SLUG_WORD="0x$(VERSION_SLUG_WORD)" \
        -DCUSTOM_VERSION=$(CUSTOM_VERSION) -DCUSTOM_NAME="\"$(CUSTOM_NAME)\"" \
-       -Wall -Isrc -I. -mthumb -flto -flto-partition=none
+       -Wall -Isrc -I. -mthumb -flto -flto-partition=none \
+       -fno-ipa-ra
 
 
 INGAME_CFLAGS=-Os -ggdb \

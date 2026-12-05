@@ -152,6 +152,58 @@ static inline void clip_text(int y) {
   font_row_mask = m;
 }
 
+// ---- Rounded shapes ------------------------------------------------------------------------------
+// Pixels cut from the left and right of the rows of a corner (distance to the top/bottom edge: 0, 1, 2, 3).
+static const uint8_t round_inset[4] = { 3, 2, 1, 1 };
+
+// Fills the pixels [x0, x1) of a row, honoring the vertical clip. VRAM has no byte writes, so an
+// odd start or end is a read-modify-write of its halfword.
+static void span8(volatile uint8_t *frame, int y, int x0, int x1, uint8_t color) {
+  if (y < clip_y0 || y >= clip_y1 || x1 <= x0)
+    return;
+  volatile uint16_t *row = (volatile uint16_t*)&frame[y * SCREEN_WIDTH];
+  if (x0 & 1) {
+    row[x0 >> 1] = (row[x0 >> 1] & 0x00FF) | ((unsigned)color << 8);
+    x0++;
+  }
+  if (x1 & 1) {
+    x1--;
+    row[x1 >> 1] = (row[x1 >> 1] & 0xFF00) | color;
+  }
+  if (x1 > x0)
+    dma_memset16(&frame[y * SCREEN_WIDTH + x0], dup8(color), (x1 - x0) / 2);
+}
+
+// Solid rectangle with rounded corners (top: only the upper corners are rounded).
+static void round_fill(volatile uint8_t *frame, int x, int y, int w, int h, uint8_t color, bool top_only) {
+  for (int i = 0; i < h; i++) {
+    int d = top_only ? i : (i < h - 1 - i ? i : h - 1 - i);
+    const int ins = d < 4 ? round_inset[d] : 0;
+    span8(frame, y + i, x + ins, x + w - ins, color);
+  }
+}
+
+// Rounded box: 2 pixel outline, optional filling (-1: transparent). Right/bottom are exclusive.
+static void round_box(volatile uint8_t *frame, int l, int r, int t, int b, uint8_t outline, int fill) {
+  const int h = b - t;
+  for (int i = 0; i < h; i++) {
+    const int d = i < h - 1 - i ? i : h - 1 - i;
+    const int ins = d < 4 ? round_inset[d] : 0;
+    const int xa = l + ins, xb = r - ins;
+    if (d < 2)
+      span8(frame, t + i, xa, xb, outline);
+    else {
+      span8(frame, t + i, xa, xa + 2, outline);
+      span8(frame, t + i, xb - 2, xb, outline);
+      if (fill >= 0)
+        span8(frame, t + i, xa + 2, xb - 2, fill);
+    }
+  }
+}
+
+// Bumped whenever a file list changes under the cursor (the cover has to be looked up again).
+static unsigned art_gen = 0;
+
 // Selection bar and scroll position of the three file lists (recent, browser, NOR).
 static struct {
   t_anim sel, scr;      // In list space (entry * row height * 16)
@@ -219,6 +271,7 @@ enum {
   SettUiAnim,
   SettUiFx,
   SettUiSound,
+  SettUiArt,
   SettSave,
   SettMAX
 };
@@ -1107,6 +1160,7 @@ static bool delete_recent_flush(unsigned entry_num) {
 
 static void recent_reload() {
   listanim[MENUTAB_RECENT].valid = false;
+  art_gen++;
   smenu.recent.selector = 0;
   smenu.recent.seloff = 0;
   smenu.anim_state = 0;
@@ -1283,6 +1337,7 @@ static void browser_reload_filter() {
   smenu.browser.seloff = MAX(0, smenu.browser.selector - BROWSER_ROWS / 2);
   smenu.browser.dispentries = fcount;
   listanim[MENUTAB_ROMBROWSE].valid = false;
+  art_gen++;
 }
 
 // Loads a new directory list in the ROM browser.
@@ -1327,6 +1382,7 @@ static void browser_reload() {
 static void flashbrowser_reload() {
   #ifdef SUPPORT_NORGAMES
   listanim[MENUTAB_NORBROWSE].valid = false;
+  art_gen++;
   smenu.fbrowser.selector = 0;
   smenu.anim_state = 0;
 
@@ -1357,16 +1413,7 @@ static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
   fobjs[objnum++] = (t_oamobj){x, y | 0x0400, 8*iconn };
 }
 
-// Selection bar for the file lists: LIST_ROWH pixels tall, made of two overlapping
-// 16x8 sprites per column (tile 63 is a solid color block). Only the top-most
-// object pixel gets blended, so the overlap does not get blended twice.
 #define OBJ_SHAPE_WIDE   0x4000       // Shape 1 (16x8 with size 0), kept in the Y word
-static void render_list_selector(int rowtop) {
-  for (unsigned i = 0; i < SCREEN_WIDTH; i += 16) {
-    fobjs[objnum++] = (t_oamobj){i, rowtop | 0x0400 | OBJ_SHAPE_WIDE, 8*63 };
-    fobjs[objnum++] = (t_oamobj){i, (rowtop + LIST_ROWH - 8) | 0x0400 | OBJ_SHAPE_WIDE, 8*63 };
-  }
-}
 
 // Guess the file type based on the file name.
 static unsigned guessicon(const char *path) {
@@ -1451,24 +1498,14 @@ static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigne
 }
 
 static void draw_box_outline(volatile uint8_t *frame, unsigned left, unsigned right, unsigned top, unsigned bottom, uint8_t color) {
-  dma_memset16(&frame[SCREEN_WIDTH * top + left], dup8(color), (right - left) / 2);
-  dma_memset16(&frame[SCREEN_WIDTH * (top + 1) + left], dup8(color), (right - left) / 2);
-  dma_memset16(&frame[SCREEN_WIDTH * (bottom - 1) + left], dup8(color), (right - left) / 2);
-  dma_memset16(&frame[SCREEN_WIDTH * (bottom - 2) + left], dup8(color), (right - left) / 2);
-  while (top < bottom) {
-    *((uint16_t*)&frame[SCREEN_WIDTH * top + left]) = dup8(color);
-    *((uint16_t*)&frame[SCREEN_WIDTH * top + right - 2]) = dup8(color);
-    top++;
-  }
+  round_box(frame, left, right, top, bottom, color, -1);
 }
 
 static void draw_box_full(
   volatile uint8_t *frame, unsigned left, unsigned right, unsigned top, unsigned bottom,
   uint8_t outlinecolor, uint8_t bgcolor
 ) {
-  draw_box_outline(frame, left, right, top, bottom, outlinecolor);
-  for (unsigned i = top + 2; i < bottom - 2; i++)
-    dma_memset16(&frame[SCREEN_WIDTH * i + left + 2], dup8(bgcolor), (right - left - 4) / 2);
+  round_box(frame, left, right, top, bottom, outlinecolor, bgcolor);
 }
 
 static void draw_button_box(
@@ -1570,15 +1607,10 @@ static void fill_rect(volatile uint8_t *frame, unsigned x, unsigned y, unsigned 
   }
 }
 
-// A box made of rectangles (so it follows the clip rectangle): 2 pixel outline, optional filling.
+// A rounded box (follows the clip rectangle): 2 pixel outline, optional filling.
 static void box_clipped(volatile uint8_t *frame, unsigned left, unsigned right, int top, int bottom,
                         uint8_t outline, int fill /* -1: transparent */) {
-  fill_rect(frame, left, top, right - left, 2, outline);
-  fill_rect(frame, left, bottom - 2, right - left, 2, outline);
-  fill_rect(frame, left, top + 2, 2, bottom - top - 4, outline);
-  fill_rect(frame, right - 2, top + 2, 2, bottom - top - 4, outline);
-  if (fill >= 0)
-    fill_rect(frame, left + 2, top + 2, right - left - 4, bottom - top - 4, fill);
+  round_box(frame, left, right, top, bottom, outline, fill);
 }
 
 static void draw_rightj_ovf(const char *t, volatile uint8_t *frame, unsigned xr, unsigned y, unsigned maxw) {
@@ -1596,6 +1628,48 @@ static unsigned tabbar_end = 100;   // X where the page tabs end (set by render_
 // Draws one row: top is the Y of the row, inside tells if it is fully visible (sprites can not be clipped)
 typedef void (*t_row_fn)(volatile uint8_t *frame, int idx, int top, bool sel, bool inside, unsigned sbw);
 
+// ---- Cover art ----------------------------------------------------------------------------------
+// A small picture of the selected game, looked up by the game code of the ROM header:
+//   /.superfw/art/<1st char>/<2nd char>/<GAMECODE>.img (see tools/cover-convert.py for the format)
+// The picture is loaded a few frames after the cursor stops. While the selected game has one, the
+// list leaves room for it on the right, otherwise the list uses the whole width.
+#define ART_MAX_W      64
+#define ART_MAX_H      64
+#define ART_PAL_BASE   96        // Palette entries used by the picture: 96 .. 96 + 63
+#define ART_BOX        72        // Frame around the picture
+#define ART_PANEL_W    76        // Room that is taken from the list
+
+// Lives in the EWRAM image (IWRAM is full): the linker script puts the .ewram section there.
+static uint8_t art_pix[ART_MAX_W * ART_MAX_H] __attribute__((aligned(4), section(".ewram")));
+static struct {
+  bool layout;       // The list leaves room for the panel
+  bool loaded;       // art_pix holds the picture of the selection "key"
+  bool resolved;     // The selection "key" was looked up already
+  uint8_t w, h;
+  unsigned key;
+  unsigned since;    // frame_count when the selection changed
+} art;
+
+static inline unsigned art_panel_w(void) {
+  return (ui_art && art.layout) ? ART_PANEL_W : 0;
+}
+
+static inline unsigned art_make_key(unsigned tab, int idx) {
+  return (tab << 28) | ((art_gen & 0xFFF) << 16) | ((unsigned)idx & 0xFFFF);
+}
+
+static void art_draw(volatile uint8_t *frame, unsigned key) {
+  const int bx = SCREEN_WIDTH - ART_BOX - 2;
+  const int by = LIST_Y0 + 2;
+  round_box(frame, bx, bx + ART_BOX, by, by + ART_BOX, FG_COLOR, BG_COLOR);
+  if (art.loaded && art.key == key) {
+    const int ox = bx + 4 + (((ART_MAX_W - art.w) / 2) & ~1);
+    const int oy = by + 4 + (ART_MAX_H - art.h) / 2;
+    for (unsigned r = 0; r < art.h; r++)
+      dma_memcpy16(&frame[(oy + r) * SCREEN_WIDTH + ox], &art_pix[r * art.w], art.w / 2);
+  }
+}
+
 // Renders the visible rows of a list, with a selection bar that glides to the selected row and
 // rows that glide when the list scrolls.
 static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int seloff, int total, t_row_fn rowfn) {
@@ -1604,6 +1678,7 @@ static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int
   const int rows = lay.rows;
   const int list_bot = LIST_Y0 + rows * LIST_ROWH;
   const unsigned sbw = total > rows ? LIST_SCROLL_W : 0;
+  const unsigned pw = art_panel_w();             // Room taken by the cover panel
 
   if (!listanim[tab].valid || tab != last_tab) {
     anim_snap(&listanim[tab].sel, selector * rh16);
@@ -1621,25 +1696,28 @@ static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int
   const int base = scr16 / rh16;                 // First (maybe partially) visible entry
   const int frac = (scr16 % rh16) / 16;          // Pixels the list is scrolled up by
 
-  clip_y0 = LIST_Y0;
-  clip_y1 = list_bot;
-  for (int k = 0; k <= rows; k++) {
-    const int idx = base + k;
-    if (idx >= total)
-      break;
-    const int top = LIST_Y0 + k * LIST_ROWH - frac;
-    rowfn(frame, idx, top, idx == selector, top >= LIST_Y0 && top + LIST_ROWH <= list_bot, sbw);
-  }
-  clip_y0 = 0;
-  clip_y1 = SCREEN_HEIGHT;
-
-  // Selection bar
+  // Selection bar (behind the texts)
   int sy = LIST_Y0 + (listanim[tab].sel.cur - scr16) / 16;
   if (sy < LIST_Y0)
     sy = LIST_Y0;
   if (sy > list_bot - LIST_ROWH)
     sy = list_bot - LIST_ROWH;
-  render_list_selector(sy);
+  clip_y0 = LIST_Y0;
+  clip_y1 = list_bot;
+  round_fill(frame, 2, sy, SCREEN_WIDTH - 2 - sbw - pw, LIST_ROWH, SEL_COLOR, false);
+
+  for (int k = 0; k <= rows; k++) {
+    const int idx = base + k;
+    if (idx >= total)
+      break;
+    const int top = LIST_Y0 + k * LIST_ROWH - frac;
+    rowfn(frame, idx, top, idx == selector, top >= LIST_Y0 && top + LIST_ROWH <= list_bot, sbw + pw);
+  }
+  clip_y0 = 0;
+  clip_y1 = SCREEN_HEIGHT;
+
+  if (pw)
+    art_draw(frame, art_make_key(tab, selector));
 
   // Scroll bar
   if (sbw) {
@@ -1653,8 +1731,8 @@ static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int
       pos = 0;
     if (pos > track - th)
       pos = track - th;
-    fill_rect(frame, SCREEN_WIDTH - 6, LIST_Y0, 4, track, FG_COLOR);
-    fill_rect(frame, SCREEN_WIDTH - 6, LIST_Y0 + pos, 4, th, HI_COLOR);
+    fill_rect(frame, SCREEN_WIDTH - 6 - pw, LIST_Y0, 4, track, FG_COLOR);
+    fill_rect(frame, SCREEN_WIDTH - 6 - pw, LIST_Y0 + pos, 4, th, HI_COLOR);
   }
 }
 
@@ -2115,7 +2193,7 @@ static const uint8_t set_groups[SetGrpCNT][10] = {
     #ifdef BUNDLE_FONT10
     SettUiFont,
     #endif
-    SettUiAnim, SettUiFx, SettUiSound, SettUiASpd, SettUiHid, 0xFF },
+    SettUiAnim, SettUiFx, SettUiSound, SettUiArt, SettUiASpd, SettUiHid, 0xFF },
   { SettHotkey, SettBootType, SettFastSD,
     #ifdef SUPPORT_NORGAMES
     SettVerifyNOR,
@@ -2287,6 +2365,10 @@ static int settings_row(unsigned idx, const char **label, const char **value, ch
     *label = msgs[lang_id][MSG_UIS_FX];
     *value = msgs[lang_id][ui_fx ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED];
     break;
+  case SettUiArt:
+    *label = msgs[lang_id][MSG_UIS_ART];
+    *value = msgs[lang_id][ui_art ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED];
+    break;
   case SettUiSound:
     *label = msgs[lang_id][MSG_UIS_SOUND];
     npf_snprintf(vb, vbsz, "< %s >", msgs[lang_id][MSG_SND_0 + ui_sound]);
@@ -2448,7 +2530,7 @@ static void sys_rows_clip(bool on) {
 }
 
 static void sys_highlight_draw(volatile uint8_t *frame) {
-  fill_rect(frame, SYS_LEFT + 2, SW_ROW0Y + sys_dy + (row_hl_y.cur - row_scr.cur) / 16, CW_ROWW, CW_ROWH - 2, HI_COLOR);
+  round_fill(frame, SYS_LEFT + 2, SW_ROW0Y + sys_dy + (row_hl_y.cur - row_scr.cur) / 16, CW_ROWW, CW_ROWH - 2, HI_COLOR, false);
 }
 
 // A thin scroll bar next to the rows, when they do not all fit.
@@ -2641,8 +2723,8 @@ void render_system(volatile uint8_t *frame) {
   sys_last_tab = cur;
 
   fill_rect(frame, SYS_LEFT + 2, SW_TAB_Y + sys_dy, CW_RIGHT - SYS_LEFT - 4, SW_TAB_H, FG_COLOR);
-  fill_rect(frame, (tab_hl_x.cur / 16) & ~1U, SW_TAB_Y + 2 + sys_dy, (tab_hl_w.cur / 16) & ~1U,
-            SW_ROW0Y - SW_TAB_Y - 2, BG_COLOR);
+  round_fill(frame, (tab_hl_x.cur / 16) & ~1U, SW_TAB_Y + 2 + sys_dy, (tab_hl_w.cur / 16) & ~1U,
+             SW_ROW0Y - SW_TAB_Y - 2, BG_COLOR, true);
   for (unsigned i = 0; i < SysTabCNT; i++)
     draw_text_ovf(msgs[lang_id][sys_tab_msgs[i]], frame, px[i] + 3, SW_TAB_Y + sys_dy, w[i] - 3);
 
@@ -2680,7 +2762,7 @@ static void render_tabbar(volatile uint8_t *frame) {
     const char *t = msgs[lang_id][game_tab_names[i]];
     const unsigned tw = (font_width(t) + 8 + 1) & ~1U;
     if (game_tabs[i] == smenu.menu_tab)
-      fill_rect(frame, x, 2, tw, 14, BG_COLOR);     // Same color as the list below: it opens into it
+      round_fill(frame, x, 2, tw, 14, BG_COLOR, true);     // Same color as the list below: it opens into it
     draw_text_ovf(t, frame, x + 4, 0, tw - 4);
     x += tw + 2;
   }
@@ -2779,6 +2861,7 @@ static void update_effects(void) {
   else {
     // Selection bar flash when pressing A
     MEM_PALETTE[256 + SEL_COLOR] = press_flash ? themes[menu_theme].hi_color : themes[menu_theme].hi_blend;
+    MEM_PALETTE[SEL_COLOR] = press_flash ? themes[menu_theme].fg_color : themes[menu_theme].hi_color;
   }
   if (press_flash)
     press_flash = press_flash > anim_frames ? press_flash - anim_frames : 0;
@@ -2790,6 +2873,145 @@ static void update_effects(void) {
 // redrawn again after a key press (or any other change of the menu state).
 bool menu_is_idle(void) {
   return !render_busy;
+}
+
+// ---- Cover art: lookup and loading ------------------------------------------------------------
+static bool art_code_valid(const char *c) {
+  for (unsigned i = 0; i < 4; i++)
+    if (!((c[i] >= 'A' && c[i] <= 'Z') || (c[i] >= '0' && c[i] <= '9')))
+      return false;
+  return true;
+}
+
+// Reads the game code from the header of a ROM file.
+static bool art_read_gamecode(const char *path, char *code) {
+  const char *ext = find_extension(path);
+  if (!ext || (strcasecmp(ext, "gba") && strcasecmp(ext, "agb")))
+    return false;
+
+  FIL fd;
+  if (FR_OK != f_open(&fd, path, FA_READ))
+    return false;
+  uint32_t hdr[0xB0 / 4];
+  UINT rd = 0;
+  const bool ok = FR_OK == f_read(&fd, hdr, sizeof(hdr), &rd) && rd == sizeof(hdr);
+  f_close(&fd);
+  if (!ok)
+    return false;
+
+  memcpy(code, &((const uint8_t*)hdr)[0xAC], 4);
+  return art_code_valid(code);
+}
+
+// Loads the picture of a game code into art_pix and the palette. False if there is none.
+static bool art_load_file(const char *code) {
+  char path[48];
+  npf_snprintf(path, sizeof(path), SUPERFW_DIR "/art/%c/%c/%c%c%c%c.img",
+               code[0], code[1], code[0], code[1], code[2], code[3]);
+
+  FIL fd;
+  if (FR_OK != f_open(&fd, path, FA_READ))
+    return false;
+
+  uint32_t hdr[3];
+  uint32_t palbuf[ART_MAX_W / 2];
+  UINT rd = 0;
+  bool ok = FR_OK == f_read(&fd, hdr, sizeof(hdr), &rd) && rd == sizeof(hdr) && hdr[0] == 0x41574653;   // "SFWA"
+  const unsigned w = hdr[1] & 0xFFFF, h = hdr[1] >> 16, n = hdr[2] & 0xFFFF;
+  ok = ok && w >= 2 && w <= ART_MAX_W && !(w & 1) && h >= 1 && h <= ART_MAX_H && n >= 1 && n <= ART_MAX_W;
+  ok = ok && FR_OK == f_read(&fd, palbuf, n * 2, &rd) && rd == n * 2;
+  ok = ok && FR_OK == f_read(&fd, art_pix, w * h, &rd) && rd == w * h;
+  f_close(&fd);
+  if (!ok)
+    return false;
+
+  for (unsigned i = 0; i < w * h; i++)
+    art_pix[i] += ART_PAL_BASE;
+  for (unsigned i = 0; i < n; i++)
+    MEM_PALETTE[ART_PAL_BASE + i] = ((const uint16_t*)palbuf)[i];
+  art.w = w;
+  art.h = h;
+  return true;
+}
+
+// Finds the cover of the selected entry of the current list.
+static bool art_lookup(void) {
+  char code[4];
+  switch (smenu.menu_tab) {
+  case MENUTAB_RECENT: {
+    const int sel = smenu.recent.selector;
+    if (sel < 0 || sel >= (int)smenu.recent.maxentries)
+      return false;
+    const t_rentry *e = &sdr_state->rentries[sel];
+    #ifdef SUPPORT_NORGAMES
+    if (e->flags & FLAG_RECENT_NOR)
+      return false;
+    #endif
+    return art_read_gamecode(e->fpath, code) && art_load_file(code);
+  }
+  case MENUTAB_ROMBROWSE: {
+    const int sel = smenu.browser.selector;
+    if (sel < 0 || sel >= (int)smenu.browser.dispentries)
+      return false;
+    const t_centry *e = sdr_state->filefilter[sel];
+    if (e->attr & AM_DIR)
+      return false;
+    char path[MAX_FN_LEN * 2];
+    npf_snprintf(path, sizeof(path), "%s%s", smenu.browser.cpath, e->fname);
+    return art_read_gamecode(path, code) && art_load_file(code);
+  }
+  #ifdef SUPPORT_NORGAMES
+  case MENUTAB_NORBROWSE: {
+    const int sel = smenu.fbrowser.selector;
+    if (sel < 0 || sel >= (int)smenu.fbrowser.maxentries)
+      return false;
+    const uint32_t gc = sdr_state->nordata.games[sel].gamecode;
+    memcpy(code, &gc, 4);
+    return art_code_valid(code) && art_load_file(code);
+  }
+  #endif
+  }
+  return false;
+}
+
+static bool art_tab_selection(unsigned *key) {
+  switch (smenu.menu_tab) {
+  case MENUTAB_RECENT:    *key = art_make_key(MENUTAB_RECENT, smenu.recent.selector);   return true;
+  case MENUTAB_ROMBROWSE: *key = art_make_key(MENUTAB_ROMBROWSE, smenu.browser.selector); return true;
+  #ifdef SUPPORT_NORGAMES
+  case MENUTAB_NORBROWSE: *key = art_make_key(MENUTAB_NORBROWSE, smenu.fbrowser.selector); return true;
+  #endif
+  }
+  return false;
+}
+
+// Runs from the main loop between frames. Looks up the cover once the cursor rests (a few frames
+// after the last move). Returns true when the screen has to be redrawn.
+bool menu_background(void) {
+  if (!menu_ready || !ui_art)
+    return false;
+  if (spop.pop_num || spop.qpop.message || spop.rtcpop.callback || spop.alert_msg)
+    return false;
+
+  unsigned key;
+  if (!art_tab_selection(&key))
+    return false;
+
+  if (key != art.key) {
+    art.key = key;
+    art.loaded = false;
+    art.resolved = false;
+    art.since = frame_count;
+    return false;
+  }
+  if (art.resolved || frame_count - art.since < 6)
+    return false;
+
+  art.resolved = true;
+  art.loaded = art_lookup();
+  const bool relayout = art.layout != art.loaded;
+  art.layout = art.loaded;
+  return relayout || art.loaded;
 }
 
 // Shows a "loading" message right away (for operations that block for a while).
@@ -2884,6 +3106,7 @@ void reload_theme(unsigned thnum) {
 
   // Palette entries for icons and other objects
   MEM_PALETTE[256 + SEL_COLOR] = themes[thnum].hi_blend;
+  MEM_PALETTE[SEL_COLOR] = themes[thnum].hi_color;     // List selection bar
 }
 
 static const struct {
@@ -3057,6 +3280,7 @@ void menu_init(int sram_testres) {
 
   // Keys held while starting (like R for the default settings) must not count as presses.
   prev_keys = curr_pressed_keys();
+  take_key_edges();
 
   // Fade in from black
   menu_ready = true;
@@ -3972,6 +4196,8 @@ static void keypress_menu_settings(unsigned newkeys) {
       ui_anim ^= 1;
     else if (smenu.set.selector == SettUiFx)
       ui_fx ^= 1;
+    else if (smenu.set.selector == SettUiArt)
+      ui_art ^= 1;
     else if (smenu.set.selector == SettBootType)
       boot_bios_splash ^= 1;
     else if (smenu.set.selector == SettCheatEn)
@@ -4257,8 +4483,8 @@ void menu_keypress(unsigned newkeys) {
     ui_beep(UiSndMove);
 }
 
-// Only repeat keys A/B and Dir
-const uint16_t keyrep = 0x0F3;
+// Only the D-pad repeats (a held A must not launch several games, or B climb several folders)
+const uint16_t keyrep = 0x0F0;
 static uint32_t keyreptmr[10] = {0};
 static uint8_t  keyrepcnt[10] = {0};
 static uint32_t prev_keys = 0;
@@ -4267,9 +4493,16 @@ static uint32_t prev_keys = 0;
 // This key repeat pattern can be tuned for speed and what not.
 uint16_t get_keypress() {
   uint32_t ckeys = curr_pressed_keys();
+  uint32_t edges = take_key_edges();      // Presses that happened while we were busy
   uint32_t mkeys = 0;
   for (unsigned i = 0; i < 10; i++) {
-    if (ckeys & (1 << i)) {
+    if ((edges & (1 << i)) && !((ckeys | prev_keys) & (1 << i))) {
+      // A tap that was over before we polled (we were busy): the V-blank sampling saw it.
+      keyreptmr[i] = systime() + KEY_REPEAT_INITIAL;
+      mkeys |= (1 << i);
+      keyrepcnt[i] = 0;
+    }
+    else if (ckeys & (1 << i)) {
       if (!(prev_keys & (1 << i))) {
         keyreptmr[i] = systime() + KEY_REPEAT_INITIAL;
         mkeys |= (1 << i);

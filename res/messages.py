@@ -65,6 +65,7 @@ en_strings = [
   "MSG_UIS_ANIM":   "Animations",
   "MSG_UIS_FX":     "Dim and fade",
   "MSG_UIS_SOUND":  "Sounds",
+  "MSG_UIS_ART":    "Cover art",
   "MSG_SND_0":      "Mute",
   "MSG_SND_1":      "Soft",
   "MSG_SND_2":      "Retro",

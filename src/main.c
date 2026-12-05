@@ -118,11 +118,45 @@ void check_pending_saves() {
 
 volatile unsigned frame_count = 0;
 
+// Key presses seen at V-blank time: a press is remembered even if the menu is busy (rendering,
+// reading the SD card) and polls the keys too late to see it held.
+static volatile uint16_t key_edges = 0;
+static uint16_t key_irq_prev = 0;
+static volatile unsigned key_edge_frame[10];
+#define KEY_EDGE_MAX_AGE   12    // Frames: older presses are dropped (they happened during some long operation)
+
 void irq_handler_fn() {
   // Clear all IRQs just in case
   REG_IF = 0xFFFF;
   // Gets called on every V-blank IRQ.
   frame_count++;
+
+  const uint16_t keys = (REG_KEYINPUT ^ 0x3FF) & 0x3FF;
+  const uint16_t pressed = keys & ~key_irq_prev;
+  key_irq_prev = keys;
+  for (unsigned i = 0; i < 10; i++)
+    if (pressed & (1 << i))
+      key_edge_frame[i] = frame_count;
+  key_edges |= pressed;
+}
+
+// Returns (and forgets) the keys pressed since the last call.
+uint16_t take_key_edges(void) {
+  set_irq_enable(false);
+  const uint16_t edges = key_edges;
+  key_edges = 0;
+  set_irq_enable(true);
+
+  uint16_t ret = 0;
+  for (unsigned i = 0; i < 10; i++)
+    if ((edges & (1 << i)) && frame_count - key_edge_frame[i] <= KEY_EDGE_MAX_AGE)
+      ret |= 1 << i;
+  return ret;
+}
+
+// Sleeps until the next interrupt (V-blank), the CPU does nothing while the menu is idle.
+static inline void cpu_halt(void) {
+  __asm__ volatile("swi 2" ::: "memory", "r0", "r1", "r2", "r3");
 }
 
 uint32_t systime() {
@@ -207,17 +241,24 @@ static int main_gba() {
       redraw = true;
     }
 
+    if (menu_background())
+      redraw = true;
+
     const unsigned cframe = frame_count;
     if (redraw || !menu_is_idle()) {
       // Animations advance once per video frame, wait for the next one if it hasn't started yet.
-      if (!redraw && cframe == prev_frame)
+      if (!redraw && cframe == prev_frame) {
+        cpu_halt();
         continue;
+      }
 
       menu_render(cframe != prev_frame ? cframe - prev_frame : 1);
       redraw = false;
 
       wait_for_vblank();    // Avoid tearing.
       menu_flip();
+    } else {
+      cpu_halt();           // Nothing to draw: wait for the next V-blank (keys are read once per frame)
     }
     prev_frame = cframe;
   }

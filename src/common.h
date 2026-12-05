@@ -199,6 +199,7 @@ extern t_patchdb_info pdbinfo;
 extern volatile unsigned frame_count;
 void ui_launch_hook(void);     // Called right before a game gets launched (fade out, silence)
 uint32_t systime();
+uint16_t take_key_edges(void);   // Keys pressed (sampled at V-blank) since the last call
 
 // Patch information for direct save mode.
 typedef struct {
@@ -216,6 +217,7 @@ typedef struct {
 void menu_init(int);    // Initializes meny system (ie. loading resources)
 void menu_render(unsigned fcnt);     // Renders the menu to the backframe
 void menu_keypress(unsigned newkeys);   // Notifies key press
+bool menu_background(void);  // Between-frames work (cover lookup), true if a redraw is needed
 bool menu_is_idle(void);  // True if the last frame is final (no animations running)
 void menu_flip();       // Swaps front and back buffer to show the last rendered frame.
 uint16_t get_keypress();

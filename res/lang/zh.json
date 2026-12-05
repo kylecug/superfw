@@ -20,6 +20,7 @@
     "MSG_SETG_UI": "界面",
     "MSG_UIS_ANIM": "界面动画",
     "MSG_UIS_FX": "压暗与淡入淡出",
+    "MSG_UIS_ART": "封面图",
     "MSG_UIS_SOUND": "操作音效",
     "MSG_SND_0": "静音",
     "MSG_SND_1": "柔和",
