@@ -1672,6 +1672,32 @@ static inline unsigned art_make_key(unsigned tab, int idx) {
   return (tab << 28) | ((art_gen & 0xFFF) << 16) | ((unsigned)idx & 0xFFFF);
 }
 
+// Release region of a GBA game: the last letter of the game code is the destination code.
+static const char *art_region(char c) {
+  switch (c) {
+  case 'J': return "JPN";
+  case 'E': return "USA";
+  case 'P': case 'X': case 'Y': case 'Z': case 'V': case 'L': case 'M': return "EUR";
+  case 'D': return "GER";
+  case 'F': return "FRA";
+  case 'S': return "ESP";
+  case 'I': return "ITA";
+  case 'K': return "KOR";
+  case 'C': return "CHN";
+  case 'T': return "TWN";
+  case 'U': return "AUS";
+  case 'H': return "NED";
+  case 'A': return "ASI";
+  case 'B': return "BRA";
+  case 'N': return "CAN";
+  case 'R': return "RUS";
+  case 'W': return "SWE";
+  case 'Q': return "DEN";
+  case 'O': return "INT";
+  }
+  return "";
+}
+
 static void art_draw(volatile uint8_t *frame, unsigned key) {
   const int bx = SCREEN_WIDTH - ART_BOX - 2;
   const int by = LIST_Y0 + 2;
@@ -1691,7 +1717,12 @@ static void art_draw(volatile uint8_t *frame, unsigned key) {
     char tmp[24];
     int y = by + ART_BOX + 2;
     human_size(tmp, sizeof(tmp), art.size);
-    draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2);
+    // Region (from the last letter of the game code) at the right of the size
+    const char *region = art.hascode ? art_region(art.code[3]) : "";
+    const unsigned rw = font_width(region);
+    draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2 - (rw ? rw + 2 : 0));
+    if (rw)
+      draw_rightj_text(region, frame, bx + ART_BOX - 2, y);
     if (art.hascode) {
       y += LIST_ROWH;
       npf_snprintf(tmp, sizeof(tmp), "ID %s", art.code);
