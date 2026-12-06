@@ -1573,19 +1573,15 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   f_mount(&fs, "0:", 0);   // Does not actually mount stuff nor access the card
 
   // Play time: the V-blanks counted since the last time go to the file (whole seconds; the
-  // frames left over stay in the counter)
-  {
-    const uint32_t frames = fiq_frames_swap(0);
-    uint32_t secs = frames / 60;
-    fiq_frames_swap(frames - secs * 60);
-    if (secs > 30 * 24 * 3600)
-      secs = 0;            // (not a sane count: the counter was not set)
-    if (guide_file[0]) {
-      set_supercard_mode(MAPPED_SDRAM, true, true);
-      play_secs = playtime_add(playtime_key(guide_file), secs);
-      set_supercard_mode(MAPPED_SDRAM, true, false);
-    }
-  }
+  // frames left over stay in the counter). The file is updated once the first frame of the menu
+  // is on screen: the card access takes a moment, and until then the screen shows the game VRAM
+  // as a bitmap (garbage).
+  const uint32_t pt_frames = fiq_frames_swap(0);
+  uint32_t pt_secs = pt_frames / 60;
+  fiq_frames_swap(pt_frames - pt_secs * 60);
+  if (pt_secs > 30 * 24 * 3600)
+    pt_secs = 0;           // (not a sane count: the counter was not set)
+  bool pt_pending = guide_file[0] != 0;
 
   uint16_t pk = 0xFFFF;    // Ensure we capture keys completely (avoid bouncing).
   unsigned hold = 0;       // Frames the current direction keys have been held
@@ -1710,6 +1706,13 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
 
     // Flip frame
     REG_DISPCNT = (REG_DISPCNT & ~0x10) | (framen << 4);
+
+    if (pt_pending) {
+      pt_pending = false;
+      set_supercard_mode(MAPPED_SDRAM, true, true);
+      play_secs = playtime_add(playtime_key(guide_file), pt_secs);
+      set_supercard_mode(MAPPED_SDRAM, true, false);
+    }
   }
 
   // Unmount the device, ensure everything is in order
