@@ -18,8 +18,8 @@
 
 ## 用 Antigravity（agy）做攻略（2026-12-06 起，省 Claude 额度）
 
-- 程序 `%USERPROFILE%\.geminiingy.exe`，非交互：`agy -p '读取并完成任务说明 <TASK.md>' --add-dir <目录> --model gemini-4-hydrogen-high --dangerously-skip-permissions --print-timeout 0s`。
-- 每个游戏一个目录（scratchpadgy\<游戏名>\），里面 TASK.md 写游戏要点，通用规则 RULES.md 与本文"规则"一致；产出 <游戏名>.txt 和 REPORT.txt。
+- 程序 `%USERPROFILE%\.gemini\bin\agy.exe`，非交互：`agy -p '读取并完成任务说明 <TASK.md>' --add-dir <目录> --model gemini-4-hydrogen-high --dangerously-skip-permissions --print-timeout 0s`。
+- 每个游戏一个目录（scratchpad\agy\<游戏名>\），里面 TASK.md 写游戏要点，通用规则 RULES.md 与本文"规则"一致；产出 <游戏名>.txt 和 REPORT.txt。
 - Claude 负责验收（编码、章节识别、抽查段落）、放卡、更新本文件。
 - 已知小问题：章节标题下面紧跟小节标题时，阅读器目录会把那一章当成目录页去掉（不影响阅读）。
 
