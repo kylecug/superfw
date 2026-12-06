@@ -629,7 +629,7 @@ static void loadrom_progress(unsigned done, unsigned total) {
   dma_memset16(&frame[0], dup8(BG_COLOR), SCREEN_WIDTH*SCREEN_HEIGHT/2);
 
   // Render a simple progress bar
-  unsigned prog = done * 200 / total;
+  unsigned prog = total ? MIN(done, total) * 200 / total : 200;     // (some callers overshoot a bit)
   for (unsigned i = 76; i < 84; i++)
     dma_memset16(&frame[SCREEN_WIDTH * i + 20], dup8(FG_COLOR), prog/2);
 
@@ -1294,7 +1294,7 @@ static inline void txt_mem(bool on) {
 static t_txtsrc txt_src = { txt_getb, 0 };
 
 static uint8_t txt_rot = 0;            // Clockwise quarter turns (0..3)
-#define TXT_THEMES      5              // Day, night, parchment, book, eye care green (then: menu theme)
+#define TXT_THEMES      8              // Day, night, parchment, book, eye care, unlit LCD, terminal, sakura (then: menu theme)
 static uint8_t txt_space = 1;          // Line spacing (txt_space_px)
 static uint8_t txt_theme = TXT_THEMES; // Page colors: one of txt_colors(), TXT_THEMES: the menu theme
 static bool txt_full = false;          // Full screen: no top bar, no key hints
@@ -2348,10 +2348,36 @@ SIZE_OPT void render_sav_menu_popup(volatile uint8_t *frame) {
   }
 }
 
-static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
+static t_glide ptab_x, ptab_w;                   // The current tab of the pop-up windows
+
+// Tabs on top of a game pop-up (L/R switch them), styled like the START window: the current tab has
+// the color of the page below it and glides when it changes.
+SIZE_OPT static void popup_tabs(volatile uint8_t *frame, unsigned cur, const uint16_t *tabs, unsigned n) {
+  unsigned w[3], px[3], sum = 0;
+  for (unsigned i = 0; i < n; i++) {
+    w[i] = (font_width(msgs[lang_id][tabs[i]]) + 8 + 1) & ~1U;
+    sum += w[i];
+  }
+  const unsigned avail = GP_R - GP_L - 8 - 2 * (n - 1);
+  if (sum > avail)
+    for (unsigned i = 0; i < n; i++)
+      w[i] = MAX(12U, (w[i] * avail / sum) & ~1U);
+  unsigned x = GP_L + 4;
+  for (unsigned i = 0; i < n; i++) {
+    px[i] = x;
+    x += w[i] + 2;
+  }
+  const int key = spop.pop_num << 8;
+  const int hx = glide(&ptab_x, key, px[cur]), hw = glide(&ptab_w, key, w[cur]);
+  fill_rect(frame, GP_L + 2, GP_T + 2, GP_R - GP_L - 4, 16, FG_COLOR);
+  round_fill(frame, hx & ~1, GP_T + 4, hw & ~1, 14, BG_COLOR, true);
+  for (unsigned i = 0; i < n; i++)
+    draw_text_ovf(msgs[lang_id][tabs[i]], frame, px[i] + 4, GP_T + 2, w[i] - 4);
+}
+
+SIZE_OPT static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
                                bool issf, const char *gcode, uint8_t ver, int save_type) {
   char tmp[64];
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_MINFO], frame, SCREEN_WIDTH/2, GP_T + 3);
 
   const char *romname = file_basename(dispname);
   unsigned twidth = font_width(romname);
@@ -2392,8 +2418,7 @@ static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
   draw_box_full(frame, GP_L + 10, GP_R - 10, GP_T + 82, GP_T + 102, FG_COLOR, HI_COLOR);
 }
 
-static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_gba_info *info, int selector) {
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_MPATCH], frame, SCREEN_WIDTH/2, GP_T + 3);
+SIZE_OPT static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_gba_info *info, int selector) {
   draw_text_ovf(msgs[lang_id][MSG_DEFS_PATCH], frame, GP_LX, GP_ROW(0), GP_LW);
   draw_central_text(msgs[lang_id][MSG_PATCH_TYPE0 + info->patch_type], frame, GP_VX - 8, GP_ROW(0));
   draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVET], frame, GP_LX, GP_ROW(1), GP_LW);
@@ -2414,9 +2439,8 @@ static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_
          (selector == GBAPatchGen)  ? msgs[lang_id][MSG_PATCHE_I] : NULL;
 }
 
-static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_gba_lcfg *data, bool rtc_patching, int selector) {
+SIZE_OPT static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_gba_lcfg *data, bool rtc_patching, int selector) {
   char tmp[64];
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_OPTS], frame, SCREEN_WIDTH/2, GP_T + 3);
   draw_text_ovf(msgs[lang_id][MSG_LOADER_LOADP], frame, GP_LX, GP_ROW(0), GP_LW);
   draw_central_text(msgs[lang_id][MSG_LOADER_LOADP0 + data->sram_load_type], frame, GP_VX, GP_ROW(0));
   draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVEP], frame, GP_LX, GP_ROW(1), GP_LW);
@@ -2445,14 +2469,14 @@ static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_g
          (selector == GBALdRemember) ? msgs[lang_id][MSG_REMEMB_I] : NULL;
 }
 
-void render_gba_load_popup(volatile uint8_t *frame) {
+SIZE_OPT void render_gba_load_popup(volatile uint8_t *frame) {
   box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
-  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
-  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
   const t_load_gba_info *info = &spop.p.load.i;
   const t_patch *p = get_game_patch(info);
   const char *ht = NULL;
+  static const uint16_t tabs[] = { MSG_GBALOAD_MINFO, MSG_GBALOAD_OPTS, MSG_GBALOAD_MPATCH };
+  popup_tabs(frame, spop.submenu, tabs, 3);
   if (spop.submenu != GbaLoadPopInfo)
     popup_selbar(frame, spop.selector);
   switch (spop.submenu) {
@@ -2487,11 +2511,23 @@ void render_gba_load_popup(volatile uint8_t *frame) {
 #define FM_T        44
 #define FM_B(n)     (FM_T + 26 + (n) * CW_ROWH)
 
-// Options of the window: "convert to UTF-8" (the last one) is only there for .txt files.
-static unsigned filemgr_rows(void) {
+// Options of the window: "convert to UTF-8" is only there for .txt files (which are read from the
+// SD card, so they get no "write to NOR" either).
+static bool filemgr_is_txt(void) {
   const t_centry *e = sdr_state->filefilter[smenu.browser.selector];
   const char *ext = find_extension(e->fname);
-  return (!(e->attr & AM_DIR) && ext && !strcasecmp(ext, "txt")) ? FiMgrCNT : FiMgrCNT - 1;
+  return !(e->attr & AM_DIR) && ext && !strcasecmp(ext, "txt");
+}
+
+static unsigned filemgr_rows(void) {
+  return filemgr_is_txt() ? 3 : FiMgrCNT - 1;
+}
+
+// Option (FiMgr*) of a row of the window.
+static unsigned filemgr_opt(unsigned row) {
+  if (filemgr_is_txt())
+    return row == 2 ? FiMgrToUTF8 : row;
+  return row;
 }
 
 SIZE_OPT void render_filemgr(volatile uint8_t *frame) {
@@ -2519,17 +2555,17 @@ SIZE_OPT void render_filemgr(volatile uint8_t *frame) {
   round_fill(frame, FM_L + 4, by, FM_W - 8, CW_ROWH - 2, HI_COLOR, false);
   for (unsigned i = 0; i < rows; i++) {
     const int y = FM_T + 24 + i * CW_ROWH;
-    draw_central_text_ovf(msgs[lang_id][opts[i]], frame, SCREEN_WIDTH / 2, y - 2, FM_W - 16);
+    draw_central_text_ovf(msgs[lang_id][opts[filemgr_opt(i)]], frame, SCREEN_WIDTH / 2, y - 2, FM_W - 16);
   }
 }
 
 
 #ifdef SUPPORT_NORGAMES
-void render_gba_norwrite(volatile uint8_t *frame) {
+SIZE_OPT void render_gba_norwrite(volatile uint8_t *frame) {
   box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
-  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
-  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
+  static const uint16_t tabs[] = { MSG_GBALOAD_MINFO, MSG_GBALOAD_MPATCH };
+  popup_tabs(frame, spop.submenu, tabs, 2);
   if (spop.submenu == GbaLoadPopInfo) {
     const t_load_gba_info *info = &spop.p.norwr.i;
     const t_patch *p = get_game_patch(info);
@@ -2549,12 +2585,12 @@ void render_gba_norwrite(volatile uint8_t *frame) {
   }
 }
 
-void render_gba_norload(volatile uint8_t *frame) {
+SIZE_OPT void render_gba_norload(volatile uint8_t *frame) {
   box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
-  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
-  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
   const t_flash_game_entry *e = spop.p.norld.e;
+  static const uint16_t tabs[] = { MSG_GBALOAD_MINFO, MSG_GBALOAD_OPTS };
+  popup_tabs(frame, spop.submenu, tabs, 2);
   if (spop.submenu == GbaLoadPopInfo) {
     int save_type = GET_GATTR_SAVEM(e->gattrs);
     char gcode[5] = {
@@ -3660,6 +3696,9 @@ static void txt_colors(void) {
     { 0x575D, 0x42D9, 0x0CC8, 0x471A },     // Parchment: yellowed paper, dark brown ink
     { 0x6FBE, 0x5F5B, 0x0C85, 0x637C },     // Book: cream paper, near black text
     { 0x67B9, 0x5734, 0x10C3, 0x5B56 },     // Eye care: pale green page, dark green text
+    { 0x7FFF, 0x5EF7, 0x0000, 0x4210 },     // Unlit LCD (original GBA in daylight): white page, pure black text
+    { 0x0000, 0x00A0, 0x23E8, 0x0940 },     // Terminal: black page, phosphor green text
+    { 0x779F, 0x6F1E, 0x184A, 0x5E7C },     // Sakura: pink page, dark wine text
   };
   if (txt_theme < TXT_THEMES) {
     for (unsigned i = 0; i < 4; i++)
@@ -5083,7 +5122,7 @@ static void keypress_popup_filemgr(unsigned newkeys) {
 
   if (newkeys & KEY_BUTTA) {
     t_centry *e = sdr_state->filefilter[smenu.browser.selector];
-    switch (spop.selector) {
+    switch (filemgr_opt(spop.selector)) {
     case FiMgrDelete:
       {
         void remove_file_action(bool confirm) {
