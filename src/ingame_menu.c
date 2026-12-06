@@ -1732,6 +1732,13 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
             copt = (copt + 1) % opcnt;
           franim = 0;
         }
+        // Left/Right in a list with no use for them: a page back/forward (the whole list fits a
+        // page, so it goes to the first/last row)
+        else if (menudata[submenu].vertical && !menudata[submenu].key_fn &&
+                 (pressed & (KEY_BUTTLEFT | KEY_BUTTRIGHT))) {
+          copt = (pressed & KEY_BUTTLEFT) ? 0 : opcnt - 1;
+          franim = 0;
+        }
         else
           franim += animspd_lut[menu_anim_speed & 0xFF] << 2;
       }

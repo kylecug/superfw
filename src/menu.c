@@ -3491,8 +3491,10 @@ static bool art_tab_selection(unsigned *key) {
   return false;
 }
 
+extern const uint16_t keyrep;
+
 // Runs from the main loop between frames. Looks up the information and cover of the selected
-// entry once the cursor rests (a few frames after the last move). Returns true when the screen
+// entry once the cursor rests (the D-pad let go, then a few frames). Returns true when the screen
 // has to be redrawn.
 bool menu_background(void) {
   // Text reader auto page turn
@@ -3518,6 +3520,10 @@ bool menu_background(void) {
     art.since = frame_count;
     return false;
   }
+  // Nothing is read while a direction is held (the list is scrolling): it starts once the key
+  // is let go and the cursor rests
+  if (curr_pressed_keys() & keyrep)
+    art.since = frame_count;
   if (art.resolved || frame_count - art.since < ART_DELAY_FRAMES)
     return false;
 
