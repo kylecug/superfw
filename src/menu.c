@@ -1531,7 +1531,7 @@ static void text_close(void) {
   txt_pos_save(txt.path, txt.top);
 }
 
-NOINLINE static void browser_open(const char *fn, uint32_t fs) {
+SIZE_OPT NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   const char *ext = find_extension(fn);
   if (ext && !strcasecmp(ext, "gba"))
     // GBA ROMs (most likely)
@@ -2307,7 +2307,7 @@ void render_browser(volatile uint8_t *frame) {
 #define RT_T        50
 #define RT_B        (RT_T + 78)
 
-void render_fw_flash_popup(volatile uint8_t *frame) {
+SIZE_OPT void render_fw_flash_popup(volatile uint8_t *frame) {
   box_clipped(frame, FW_L, FW_R, FW_T, FW_B, FG_COLOR, BG_COLOR);
 
   draw_central_text(msgs[lang_id][MSG_FWUPD_MENU], frame, 120, FW_T + 6);
@@ -2334,7 +2334,7 @@ void render_fw_flash_popup(volatile uint8_t *frame) {
   draw_central_text(smsg[spop.p.update.curr_state], frame, 120, FW_T + 66);
 }
 
-void render_sav_menu_popup(volatile uint8_t *frame) {
+SIZE_OPT void render_sav_menu_popup(volatile uint8_t *frame) {
   box_clipped(frame, SV_L, SV_R, SV_T, SV_B, FG_COLOR, BG_COLOR);
 
   for (unsigned i = 0; i < 4; i++) {
@@ -2490,7 +2490,7 @@ static unsigned filemgr_rows(void) {
   return (!(e->attr & AM_DIR) && ext && !strcasecmp(ext, "txt")) ? FiMgrCNT : FiMgrCNT - 1;
 }
 
-void render_filemgr(volatile uint8_t *frame) {
+SIZE_OPT void render_filemgr(volatile uint8_t *frame) {
   t_centry *e = sdr_state->filefilter[smenu.browser.selector];
   const char *bn = file_basename(e->fname);
   const unsigned rows = filemgr_rows();
@@ -3717,6 +3717,57 @@ static void txl_put(const char *s, unsigned x, unsigned maxw, uint8_t color) {
 
 // Copies columns [x0, x1) of the line buffer to the page, the top of the text cell at ly. Only
 // the rows of a text row are copied (cells overlap their neighbours a bit).
+// Copies columns [x0, x1) of the line buffer (rows r0..r1-1) to a turned page: each column becomes
+// a short screen row of m = r1 - r0 pixels starting at fx. Buffer pixel k of the screen row is at
+// src + c + k * step. Runs from IWRAM in ARM mode (it is most of the time spent drawing a turned
+// page); two columns are done at once (one halfword read gives a pixel of both) and the screen
+// gets halfword writes.
+ARM_CODE IWRAM_CODE NOINLINE
+static void txl_turn(volatile uint8_t *frame, const volatile uint8_t *src, int step, int x0, int x1,
+                     int fx, int m, bool cw) {
+  for (int c = x0; c < x1; ) {
+    const int pair = !(c & 1) && c + 1 < x1;            // Columns c and c + 1 share a halfword
+    const int y0 = cw ? c : SCREEN_HEIGHT - 1 - c;      // Screen row of column c
+    const int y1 = cw ? c + 1 : SCREEN_HEIGHT - 2 - c;
+    volatile uint16_t *d0 = (volatile uint16_t*)&frame[y0 * SCREEN_WIDTH + (fx & ~1)];
+    volatile uint16_t *d1 = (volatile uint16_t*)&frame[y1 * SCREEN_WIDTH + (fx & ~1)];
+    const volatile uint8_t *p = src + c;
+    int k = 0;
+    unsigned lo0 = 0, lo1 = 0;
+    if (fx & 1) {                                        // Odd start: the first pixel goes alone
+      lo0 = *d0 & 0x00FF;
+      if (pair)
+        lo1 = *d1 & 0x00FF;
+    }
+    bool half = fx & 1;                                  // A low byte is waiting for its pair
+    for (; k < m; k++, p += step) {
+      unsigned v0, v1 = 0;
+      if (pair) {
+        const unsigned h = *(const volatile uint16_t*)p;
+        v0 = h & 0xFF;
+        v1 = h >> 8;
+      } else
+        v0 = *p;
+      if (!half) {
+        lo0 = v0;
+        lo1 = v1;
+        half = true;
+      } else {
+        *d0++ = lo0 | (v0 << 8);
+        if (pair)
+          *d1++ = lo1 | (v1 << 8);
+        half = false;
+      }
+    }
+    if (half) {                                          // Odd end: keep the pixel after it
+      *d0 = (*d0 & 0xFF00) | lo0;
+      if (pair)
+        *d1 = (*d1 & 0xFF00) | lo1;
+    }
+    c += pair ? 2 : 1;
+  }
+}
+
 static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
   const int pw = txt_pw(), b0 = (16 - lay.rowh) / 2, n = x1 - x0;
   int r0 = b0, r1 = b0 + lay.rowh;          // Rows of the buffer that are drawn (clipped)
@@ -3738,8 +3789,15 @@ static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
         put_span(frame, SCREEN_HEIGHT - 1 - (ly + r), pw - x1, px, n);
       }
     }
-  } else {
+  } else if (txl_key < 0) {
     // Each column of the buffer is a (short) row on the screen
+    const int m = r1 - r0;
+    if (txt_rot == 1)
+      txl_turn(frame, &txt_lbuf[(r1 - 1) * pw], -pw, x0, x1, SCREEN_WIDTH - (ly + r1), m, true);
+    else
+      txl_turn(frame, &txt_lbuf[r0 * pw], pw, x0, x1, ly + r0, m, false);
+  } else {
+    // (the same, with transparent pixels: the menu rows)
     const int m = r1 - r0;
     for (int c = x0; c < x1; c++) {
       for (int k = 0; k < m; k++)
@@ -5253,7 +5311,7 @@ static void keypress_menu_norbrowse(unsigned newkeys) {
 }
 #endif
 
-static void keypress_menu_settings(unsigned newkeys) {
+SIZE_OPT static void keypress_menu_settings(unsigned newkeys) {
   // Up/Down move through the rows of the group (wrapping around), the window switches the group.
   // Every group remembers its own selected row.
   const unsigned rows = set_group_len(smenu.set.group) + 1;
@@ -5381,7 +5439,7 @@ static void keypress_menu_settings(unsigned newkeys) {
   reload_theme(menu_theme);
 }
 
-static void keypress_menu_tools(unsigned newkeys) {
+SIZE_OPT static void keypress_menu_tools(unsigned newkeys) {
   // (wraps around at the ends, like the other pages of the window)
   if (newkeys & KEY_BUTTUP)
     smenu.tools.selector = smenu.tools.selector ? smenu.tools.selector - 1 : ToolsMAX - 1;
@@ -5474,7 +5532,7 @@ static void keypress_menu_tools(unsigned newkeys) {
 }
 
 // Info tab: left/right switch the info panel, A toggles the temporary flashing permission.
-static void keypress_menu_info(unsigned newkeys) {
+SIZE_OPT static void keypress_menu_info(unsigned newkeys) {
   if (newkeys & KEY_BUTTRIGHT)
     smenu.info.selector = (smenu.info.selector + 1) % 4;
   if (newkeys & KEY_BUTTLEFT)
@@ -5484,7 +5542,7 @@ static void keypress_menu_info(unsigned newkeys) {
 }
 
 // The START window: L/R switch the tab, the keys of the tab go to the tab itself.
-static void keypress_popup_system(unsigned newkeys) {
+SIZE_OPT static void keypress_popup_system(unsigned newkeys) {
   if (newkeys & KEY_BUTTSTA) {
     spop.pop_num = POPUP_NONE;
     return;
