@@ -1013,7 +1013,7 @@ static void prepare_gba_settings(t_load_gba_lcfg *data, bool uses_dsaving, uint3
 }
 
 
-static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) {
+SIZE_OPT static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) {
   if (fs > MAX_GBA_ROM_SIZE) {
     // The ROM is too big to be loaded!
     spop.alert_msg = msgs[lang_id][MSG_ERR_TOOBIG];
@@ -1078,7 +1078,7 @@ static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) 
 }
 
 #ifdef SUPPORT_NORGAMES
-static void browser_open_nor(const t_flash_game_entry * e) {
+SIZE_OPT static void browser_open_nor(const t_flash_game_entry * e) {
   // Use attributes to determine patched save method.
   const bool game_no_save = GET_GATTR_SAVEM(e->gattrs) <= SaveTypeNone;
   const bool game_uses_dsaving = (e->gattrs & GATTR_SAVEDS);
@@ -3051,7 +3051,7 @@ static void render_sys_settings(volatile uint8_t *frame, unsigned grp) {
 
 // Info tab: a few lines about the firmware/flash/patch database/SD card (left/right switch them)
 // and, below them, the firmware flashing unlock button with the risks.
-static void render_sys_info(volatile uint8_t *frame) {
+SIZE_OPT static void render_sys_info(volatile uint8_t *frame) {
   uint32_t vmaj = VERSION_WORD >> 16;
   uint32_t vmin = VERSION_WORD & 0xFFFF;
   uint32_t gitver = VERSION_SLUG_WORD;
@@ -3113,7 +3113,7 @@ static void render_sys_info(volatile uint8_t *frame) {
                        CW_RIGHT - SYS_LEFT - 12, &smenu.anim_state);
 }
 
-static void render_sys_tools(volatile uint8_t *frame) {
+SIZE_OPT static void render_sys_tools(volatile uint8_t *frame) {
   int first, frac;
   sys_rows_anim(SysTabTools, smenu.tools.selector, ToolsMAX, &first, &frac);
 
@@ -4012,8 +4012,67 @@ static void txt_chap_run(int run) {
     TXT_CHAP[txt_nchap++] = last;
 }
 
+// Chapter list cache: /.superfw/txtidx/<hash of the path>.bin = { magic, text length, start, count,
+// offsets }. It is only used while the length of the text is the same as when it was saved, so a
+// changed file is scanned again.
+#define TXTIDX_DIR      "/.superfw/txtidx"
+#define TXTIDX_MAGIC    0x31584354     // "TCX1"
+
+static void txt_idx_name(char *fn) {
+  npf_snprintf(fn, 40, TXTIDX_DIR "/%08x.bin", (unsigned)txt_path_hash(txt.path));
+}
+
+SIZE_OPT static bool txt_idx_load(void) {
+  char fn[40];
+  txt_idx_name(fn);
+  FIL fd;
+  if (FR_OK != f_open(&fd, fn, FA_READ))
+    return false;
+  uint32_t h[4], buf[128];
+  UINT rd;
+  bool ok = FR_OK == f_read(&fd, h, sizeof(h), &rd) && rd == sizeof(h) &&
+            h[0] == TXTIDX_MAGIC && h[1] == txt.len && h[2] == txt.start && h[3] <= TXT_CHAP_MAX;
+  for (unsigned i = 0; ok && i < h[3]; i += 128) {
+    const unsigned n = MIN(128U, h[3] - i);
+    ok = FR_OK == f_read(&fd, buf, n * 4, &rd) && rd == n * 4;
+    if (ok) {
+      txt_mem(true);
+      for (unsigned k = 0; k < n; k++)
+        TXT_CHAP[i + k] = buf[k];
+      txt_mem(false);
+    }
+  }
+  f_close(&fd);
+  if (ok)
+    txt_nchap = h[3];
+  return ok;
+}
+
+SIZE_OPT static void txt_idx_save(void) {
+  char fn[40];
+  txt_idx_name(fn);
+  f_mkdir(TXTIDX_DIR);
+  FIL fd;
+  if (FR_OK != f_open(&fd, fn, FA_WRITE | FA_CREATE_ALWAYS))
+    return;
+  uint32_t h[4] = { TXTIDX_MAGIC, txt.len, txt.start, txt_nchap }, buf[128];
+  UINT wr;
+  bool ok = FR_OK == f_write(&fd, h, sizeof(h), &wr);
+  for (unsigned i = 0; ok && i < (unsigned)txt_nchap; i += 128) {
+    const unsigned n = MIN(128U, (unsigned)txt_nchap - i);
+    txt_mem(true);
+    for (unsigned k = 0; k < n; k++)
+      buf[k] = TXT_CHAP[i + k];
+    txt_mem(false);
+    ok = FR_OK == f_write(&fd, buf, n * 4, &wr);
+  }
+  f_close(&fd);
+}
+
 SIZE_OPT static void txt_scan_chapters(void) {
   show_loading();
+  if (txt_idx_load())
+    return;
   txt_nchap = 0;
   bool body = true;                    // Some text since the last heading
   int run = 0;                         // First heading after the last text
@@ -4043,6 +4102,7 @@ SIZE_OPT static void txt_scan_chapters(void) {
   if (!body)
     txt_chap_run(run);
   txt_mem(false);
+  txt_idx_save();
 }
 
 SIZE_OPT static void txt_marks_load(void) {
@@ -4579,7 +4639,7 @@ void start_flash_update(const char *fn, unsigned fwsize, bool validate_superfw) 
   }
 }
 
-static void keypress_popup_loadgba(unsigned newkeys) {
+SIZE_OPT static void keypress_popup_loadgba(unsigned newkeys) {
   const unsigned maxm[] = {
     GBAInfoCNT,
     GBALdSetCNT,
@@ -4822,7 +4882,7 @@ static void keypress_popup_flash(unsigned newkeys) {
 }
 
 #ifdef SUPPORT_NORGAMES
-static void keypress_popup_norwrite(unsigned newkeys) {
+SIZE_OPT static void keypress_popup_norwrite(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     spop.selector = MAX(0, spop.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
@@ -4923,7 +4983,7 @@ static void keypress_popup_norwrite(unsigned newkeys) {
   }
 }
 
-static void keypress_popup_norload(unsigned newkeys) {
+SIZE_OPT static void keypress_popup_norload(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     spop.selector = MAX(0, spop.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
@@ -5066,7 +5126,7 @@ static void keypress_popup_norload(unsigned newkeys) {
 
 // Converts a text file to UTF-8 (GBK and UTF-16 ones), replacing it: the in-game reader only
 // reads UTF-8. Written to a temporary file first, the original is only removed once that worked.
-static void text_convert(const char *fn) {
+SIZE_OPT static void text_convert(const char *fn) {
   show_loading();
   unsigned len;
   bool trunc;
@@ -5114,7 +5174,7 @@ static void text_convert(const char *fn) {
     spop.alert_msg = msgs[lang_id][MSG_ERR_GENERIC];
 }
 
-static void keypress_popup_filemgr(unsigned newkeys) {
+SIZE_OPT static void keypress_popup_filemgr(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     spop.selector = MAX(0, spop.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
