@@ -2511,23 +2511,34 @@ SIZE_OPT void render_gba_load_popup(volatile uint8_t *frame) {
 #define FM_T        44
 #define FM_B(n)     (FM_T + 26 + (n) * CW_ROWH)
 
-// Options of the window: "convert to UTF-8" is only there for .txt files (which are read from the
-// SD card, so they get no "write to NOR" either).
-static bool filemgr_is_txt(void) {
+// Options of the window: "write to NOR" is only for GBA ROMs (the other systems run through emulators
+// loaded from the SD card), "convert to UTF-8" only for .txt files (read from the SD card too).
+static unsigned filemgr_list(uint8_t *o) {
   const t_centry *e = sdr_state->filefilter[smenu.browser.selector];
   const char *ext = find_extension(e->fname);
-  return !(e->attr & AM_DIR) && ext && !strcasecmp(ext, "txt");
+  const bool file = !(e->attr & AM_DIR) && ext;
+  unsigned n = 0;
+  o[n++] = FiMgrDelete;
+  o[n++] = FiMgrHide;
+  #ifdef SUPPORT_NORGAMES
+  if (file && (!strcasecmp(ext, "gba") || !strcasecmp(ext, "agb")))
+    o[n++] = FiMgrWriteNOR;
+  #endif
+  if (file && !strcasecmp(ext, "txt"))
+    o[n++] = FiMgrToUTF8;
+  return n;
 }
 
 static unsigned filemgr_rows(void) {
-  return filemgr_is_txt() ? 3 : FiMgrCNT - 1;
+  uint8_t o[FiMgrCNT];
+  return filemgr_list(o);
 }
 
 // Option (FiMgr*) of a row of the window.
 static unsigned filemgr_opt(unsigned row) {
-  if (filemgr_is_txt())
-    return row == 2 ? FiMgrToUTF8 : row;
-  return row;
+  uint8_t o[FiMgrCNT];
+  filemgr_list(o);
+  return o[row];
 }
 
 SIZE_OPT void render_filemgr(volatile uint8_t *frame) {
@@ -3932,6 +3943,41 @@ static bool hd_num(unsigned cp) {
   return false;
 }
 
+// Length of the word w (lower case) at the start of s, ignoring the case; 0 if it is not there.
+static unsigned hd_word(const uint8_t *s, unsigned n, const char *w) {
+  unsigned k = 0;
+  for (; w[k]; k++)
+    if (k >= n || (s[k] | 0x20) != w[k])
+      return 0;
+  return (k < n && (s[k] | 0x20) >= 'a' && (s[k] | 0x20) <= 'z') ? 0 : k;
+}
+
+// English headings: "Chapter 12", "CHAPTER XII: Title", "Part Two", "Book 3", "Prologue", "Epilogue",
+// and a roman numeral alone ("IV."). Short lines only, and "Chapter" must be followed by a number
+// or a capital ("Chapter one was long" is text).
+static bool hd_english(const uint8_t *s, unsigned n, unsigned total) {
+  static const char *const kw[] = { "chapter", "part", "book" };
+  static const char *const solo[] = { "prologue", "epilogue", "preface", "interlude", "appendix" };
+  if (total > 60)
+    return false;
+  for (unsigned j = 0; j < 3; j++) {
+    const unsigned k = hd_word(s, n, kw[j]);
+    if (k && k + 1 < n && s[k] == ' ')
+      return (s[k + 1] >= '0' && s[k + 1] <= '9') || (s[k + 1] >= 'A' && s[k + 1] <= 'Z');
+  }
+  for (unsigned j = 0; j < 5; j++) {
+    const unsigned k = hd_word(s, n, solo[j]);
+    if (k)
+      return k >= n || s[k] == '\r' || s[k] == ':' || s[k] == '.' || s[k] == '-' ||
+             (k + 1 < n && s[k] == ' ' && ((s[k + 1] >= 'A' && s[k + 1] <= 'Z') || (s[k + 1] >= '0' && s[k + 1] <= '9')));
+  }
+  unsigned k = 0;
+  while (k < n && k < 9 && s[k] && strchr("IVXLCDM", s[k]))
+    k++;
+  return k && k < 9 && (k > 1 || (k < n && s[k] == '.')) && (k >= n || s[k] == '.' || s[k] == '\r') &&
+         (k + 1 >= n || s[k] != '.' || s[k + 1] == '\r' || s[k + 1] == ' ');
+}
+
 // s: the start of the line (n bytes of it), total: length of the whole line.
 static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
   static const uint16_t ends[] = { 0x7AE0, 0x56DE, 0x8282, 0x5377, 0x96C6, 0x90E8, 0x7BC7,   // 章回节卷集部篇
@@ -3939,7 +3985,7 @@ static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
   unsigned i = 0;
   while (hd_space(s, n, &i));
   const unsigned i0 = i;
-  if (i + 8 <= n && (!memcmp(&s[i], "Chapter ", 8) || !memcmp(&s[i], "CHAPTER ", 8)))
+  if (hd_english(&s[i], n - i, total))
     return true;
   const bool di = i + 3 <= n && s[i] == 0xE7 && s[i + 1] == 0xAC && s[i + 2] == 0xAC;     // 第
   if (di)

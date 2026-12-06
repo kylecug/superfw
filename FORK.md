@@ -47,6 +47,8 @@
   ④ 阅读器主题新增 **无背光屏**（纯白底纯黑字，给原版 GBA 在自然光下反光看）、**终端绿**（黑底荧光绿字）、**樱花粉**。
 - **v41**：阅读器**章节目录缓存**：第一次打开某本书的"章节"仍要扫描全文，扫描结果存到 `/.superfw/txtidx/<路径哈希>.bin`，
   以后再打开同一本书的章节列表直接读缓存（文本长度变了就自动重扫）。阅读进度（txtpos.bin）和书签（txtmarks.bin）本来就是按文件保存的，不用重复存。
+- **v42**：① 英文章节识别：Chapter 12 / CHAPTER XII: Title / Part Two / Book 3 / Prologue / Epilogue / Preface / Interlude / Appendix，以及单独一行的罗马数字（IV.）；只认短行，
+  "Chapter one was long..."这种正文不会被当成章节；② SELECT 文件菜单的"写入 NOR"只对 .gba / .agb 显示（其他机型的游戏靠 SD 卡上的模拟器运行，写进 NOR 没有用）。
 - 游戏攻略 txt 的整理进度、来源、待办和工具见 [GUIDES.md](GUIDES.md)（攻略文件本身不在仓库里）。
 
 ## 改动一览
