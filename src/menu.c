@@ -142,6 +142,26 @@ static void anim_step(t_anim *a) {
     render_busy = true;
 }
 
+// Code that runs once in a while (loading, saving, scanning): built for size, the EWRAM is full.
+#define SIZE_OPT __attribute__((optimize("Os")))
+
+// A selection bar (or a scroll offset) that glides to its target, in pixels. It snaps to the target
+// when the thing it belongs to changes (key) or was not drawn in the previous frame.
+typedef struct { t_anim a; int key; unsigned serial; } t_glide;
+static unsigned render_serial;                     // Counts the rendered frames
+
+static int glide(t_glide *g, int key, int v) {
+  if (g->key != key || g->serial + 1 != render_serial)
+    anim_snap(&g->a, v * 16);
+  else {
+    anim_to(&g->a, v * 16);
+    anim_step(&g->a);
+  }
+  g->key = key;
+  g->serial = render_serial;
+  return g->a.cur / 16;
+}
+
 // Masks the glyph rows that fall out of the clip rectangle (a glyph cell is 16 rows tall).
 static inline void clip_text(int y) {
   uint16_t m = 0xFFFF;
@@ -1366,7 +1386,7 @@ static void txw_cp(unsigned cp) {
 
 // Loads a text file into TXT_BUF as UTF-8 (the encoding is detected: a BOM means UTF-16 or UTF-8,
 // otherwise it is UTF-8 if it looks like it, GBK if not). Returns the encoding, -1 on errors.
-static int txt_load(const char *fn, unsigned *len, bool *trunc) {
+SIZE_OPT static int txt_load(const char *fn, unsigned *len, bool *trunc) {
   FIL fd;
   if (FR_OK != f_open(&fd, fn, FA_READ))
     return -1;
@@ -1475,7 +1495,7 @@ static int txt_load(const char *fn, unsigned *len, bool *trunc) {
   return enc;
 }
 
-static void text_open(const char *fn) {
+SIZE_OPT static void text_open(const char *fn) {
   show_loading();
   unsigned len;
   bool trunc;
@@ -1698,8 +1718,11 @@ static inline void render_icon(unsigned x, unsigned y, unsigned iconn) {
 #define GP_TW       (GP_R - GP_L - 16)          // Width of centered texts
 
 // Selection bar of the option pages of the pop-ups.
+static t_glide win_bar = { .key = -1 };          // Selection bar of the pop-up windows
+
 static void popup_selbar(volatile uint8_t *frame, unsigned selector) {
-  round_fill(frame, GP_L + 4, GP_ROW(selector) + 1, GP_R - GP_L - 8, 14, SEL_COLOR, false);
+  const int y = glide(&win_bar, spop.pop_num << 8 | spop.submenu, GP_ROW(selector) + 1);
+  round_fill(frame, GP_L + 4, y, GP_R - GP_L - 8, 14, SEL_COLOR, false);
 }
 
 static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
@@ -2488,10 +2511,10 @@ void render_filemgr(volatile uint8_t *frame) {
     #endif
     [FiMgrToUTF8] = MSG_FMGR_TOUTF8,
   };
+  const int by = glide(&win_bar, spop.pop_num << 8, FM_T + 24 + spop.selector * CW_ROWH);
+  round_fill(frame, FM_L + 4, by, FM_W - 8, CW_ROWH - 2, HI_COLOR, false);
   for (unsigned i = 0; i < rows; i++) {
     const int y = FM_T + 24 + i * CW_ROWH;
-    if (i == spop.selector)
-      round_fill(frame, FM_L + 4, y, FM_W - 8, CW_ROWH - 2, HI_COLOR, false);
     draw_central_text_ovf(msgs[lang_id][opts[i]], frame, SCREEN_WIDTH / 2, y - 2, FM_W - 16);
   }
 }
@@ -3638,8 +3661,13 @@ static void txt_rect(volatile uint8_t *frame, int lx, int ly, int w, int h, uint
 }
 
 // A rectangle with rounded corners (one page row at a time).
+// Vertical clip of the page drawing (page rows [txc0, txc1)), for the rows gliding in the menu
+static int txc0 = -1000, txc1 = 1000;
+
 static void txt_round(volatile uint8_t *frame, int lx, int ly, int w, int h, uint8_t color) {
   for (int i = 0; i < h; i++) {
+    if (ly + i < txc0 || ly + i >= txc1)
+      continue;
     const int d = i < h - 1 - i ? i : h - 1 - i;
     const int ins = d < 4 ? round_inset[d] : 0;
     txt_rect(frame, lx + ins, ly + i, w - 2 * ins, 1, color);
@@ -3647,10 +3675,19 @@ static void txt_round(volatile uint8_t *frame, int lx, int ly, int w, int h, uin
 }
 
 // Writes n pixels to a row of the screen (VRAM has no byte writes: odd ends are read-modify-write).
+// Pixels of the line buffer that are not drawn (txl_key >= 0: text on top of what is there)
+static int txl_key = -1;
+
 static void put_span(volatile uint8_t *frame, int fy, int fx, const uint8_t *px, int n) {
   if (fy < 0 || fy >= SCREEN_HEIGHT || fx < 0 || fx + n > SCREEN_WIDTH || n <= 0)
     return;
   volatile uint16_t *row = (volatile uint16_t*)&frame[fy * SCREEN_WIDTH];
+  if (txl_key >= 0) {
+    for (int k = 0; k < n; k++, fx++)
+      if (px[k] != txl_key)
+        row[fx >> 1] = (fx & 1) ? (row[fx >> 1] & 0x00FF) | (px[k] << 8) : (row[fx >> 1] & 0xFF00) | px[k];
+    return;
+  }
   int i = 0;
   if (fx & 1) {
     row[fx >> 1] = (row[fx >> 1] & 0x00FF) | (px[0] << 8);
@@ -3681,10 +3718,17 @@ static void txl_put(const char *s, unsigned x, unsigned maxw, uint8_t color) {
 // Copies columns [x0, x1) of the line buffer to the page, the top of the text cell at ly. Only
 // the rows of a text row are copied (cells overlap their neighbours a bit).
 static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
-  const int pw = txt_pw(), rh = lay.rowh, b0 = (16 - rh) / 2, n = x1 - x0;
+  const int pw = txt_pw(), b0 = (16 - lay.rowh) / 2, n = x1 - x0;
+  int r0 = b0, r1 = b0 + lay.rowh;          // Rows of the buffer that are drawn (clipped)
+  if (ly + r0 < txc0)
+    r0 = txc0 - ly;
+  if (ly + r1 > txc1)
+    r1 = txc1 - ly;
+  if (r1 <= r0)
+    return;
   uint8_t px[SCREEN_WIDTH];
   if (txt_rot == 0 || txt_rot == 2) {
-    for (int r = b0; r < b0 + rh; r++) {
+    for (int r = r0; r < r1; r++) {
       const uint8_t *src = &txt_lbuf[r * pw];
       if (txt_rot == 0)
         put_span(frame, ly + r, x0, &src[x0], n);
@@ -3696,26 +3740,30 @@ static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
     }
   } else {
     // Each column of the buffer is a (short) row on the screen
+    const int m = r1 - r0;
     for (int c = x0; c < x1; c++) {
-      for (int k = 0; k < rh; k++)
-        px[k] = (txt_rot == 1) ? txt_lbuf[(b0 + rh - 1 - k) * pw + c] : txt_lbuf[(b0 + k) * pw + c];
+      for (int k = 0; k < m; k++)
+        px[k] = (txt_rot == 1) ? txt_lbuf[(r1 - 1 - k) * pw + c] : txt_lbuf[(r0 + k) * pw + c];
       if (txt_rot == 1)
-        put_span(frame, c, SCREEN_WIDTH - (ly + b0 + rh), px, rh);
+        put_span(frame, c, SCREEN_WIDTH - (ly + r1), px, m);
       else
-        put_span(frame, SCREEN_HEIGHT - 1 - c, ly + b0, px, rh);
+        put_span(frame, SCREEN_HEIGHT - 1 - c, ly + r0, px, m);
     }
   }
 }
 
 // A text row of the page: label on the left, value (optional) on the right, columns [x0, x1).
-static void txt_row(volatile uint8_t *frame, int ly, int x0, int x1, uint8_t bg,
-                    const char *label, const char *value) {
+// Drawn on top of what is there (the menu window and its selection bar).
+static void txt_row(volatile uint8_t *frame, int ly, int x0, int x1, const char *label, const char *value) {
   const unsigned vw = value ? font_width(value) : 0;
-  txl_begin(bg);
+  const uint8_t key = c_txt ? 0 : 1;
+  txl_begin(key);
   txl_put(label, x0 + 4, x1 - x0 - 8 - (vw ? vw + 6 : 0), c_txt);
   if (value)
     txl_put(value, x1 - 4 - vw, vw, c_txt);
+  txl_key = key;
   txl_end(frame, ly, x0, x1);
+  txl_key = -1;
 }
 
 static unsigned txt_pct(unsigned off) {
@@ -3844,7 +3892,7 @@ static void txt_chap_run(int run) {
     TXT_CHAP[txt_nchap++] = last;
 }
 
-static void txt_scan_chapters(void) {
+SIZE_OPT static void txt_scan_chapters(void) {
   show_loading();
   txt_nchap = 0;
   bool body = true;                    // Some text since the last heading
@@ -3877,7 +3925,7 @@ static void txt_scan_chapters(void) {
   txt_mem(false);
 }
 
-static void txt_marks_load(void) {
+SIZE_OPT static void txt_marks_load(void) {
   t_txtmarks recs[TXTMARKS_RECS];
   memset(&txt_marks, 0, sizeof(txt_marks));
   txt_marks.hash = txt_path_hash(txt.path);
@@ -3894,7 +3942,7 @@ static void txt_marks_load(void) {
 }
 
 // Saves the bookmarks of this file (first in the file, the other files after it).
-static void txt_marks_save(void) {
+SIZE_OPT static void txt_marks_save(void) {
   t_txtmarks recs[TXTMARKS_RECS + 1];
   FIL fd;
   UINT rd = 0;
@@ -3938,16 +3986,22 @@ static void render_txt_menu(volatile uint8_t *frame) {
   txt_round(frame, mx + 2, my + 2, mw - 4, mh - 4, c_bg);
   char tmp[TXT_LINE_MAX];
 
-  for (unsigned i = 0; i < rows; i++) {
-    const int ry = my + 4 + i * lay.rowh;          // Top of the row
-    const unsigned idx = tmenu.view ? tmenu.lscr + i : i;
-    const bool sel = tmenu.view ? (int)idx == tmenu.lsel : idx == tmenu.sel;
-    if (tmenu.view && idx >= txt_list_len())
+  // The selection bar glides to the selected row, the lists scroll smoothly
+  static t_glide g_sel = { .key = -1 }, g_scr = { .key = -1 };
+  const int rh = lay.rowh, top = my + 4, key = tmenu.view | txt_rot << 4;
+  const int selc = glide(&g_sel, key, (tmenu.view ? tmenu.lsel : tmenu.sel) * rh);
+  const int scrc = glide(&g_scr, key, tmenu.view ? tmenu.lscr * rh : 0);
+  const unsigned base = scrc / rh, frac = scrc % rh;
+  txc0 = top;
+  txc1 = top + rows * rh;
+  txt_round(frame, mx + 4, top + selc - scrc, mw - 8, rh, c_hi);
+
+  for (unsigned i = 0; i <= rows; i++) {
+    const int ry = top + i * rh - (int)frac;       // Top of the row
+    const unsigned idx = base + i;
+    if (tmenu.view ? idx >= txt_list_len() : idx >= TmCNT)
       break;
-    if (sel)
-      txt_round(frame, mx + 4, ry, mw - 8, lay.rowh, c_hi);
-    const uint8_t bg = sel ? c_hi : c_bg;
-    const int ly = ry - (16 - lay.rowh) / 2;       // Text cell top
+    const int ly = ry - (16 - rh) / 2;             // Text cell top
     char val[32];
     if (tmenu.view == 0) {
       const char *v = NULL;
@@ -3969,25 +4023,27 @@ static void render_txt_menu(volatile uint8_t *frame) {
       static const uint16_t labels[TmCNT] = {
         MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_NIGHT, MSG_TXM_FULL, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
       };
-      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, msgs[lang_id][labels[idx]], v);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, msgs[lang_id][labels[idx]], v);
     }
     else if (tmenu.view == 1) {
       txt_mem(true);
       txt_line(&txt_src, TXT_CHAP[idx], mw - 24, tmp);
       txt_mem(false);
-      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, tmp, NULL);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, tmp, NULL);
     }
     else if (idx == 0)
-      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, msgs[lang_id][MSG_TXM_ADDMARK], NULL);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, msgs[lang_id][MSG_TXM_ADDMARK], NULL);
     else {
       const unsigned off = txt_marks.off[idx - 1];
       npf_snprintf(val, sizeof(val), "%u%%", txt_pct(off));
       txt_mem(true);
       txt_line(&txt_src, off, mw - 24 - font_width(val) - 6, tmp);
       txt_mem(false);
-      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, tmp, val);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, tmp, val);
     }
   }
+  txc0 = -1000;
+  txc1 = 1000;
 }
 
 static void render_text_popup(volatile uint8_t *frame) {
@@ -4115,6 +4171,7 @@ static const struct {
 void menu_render(unsigned fcnt) {
   anim_frames = fcnt > 6 ? 6 : fcnt;
   render_busy = false;
+  render_serial++;
   objnum = 0;
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
   if (snd_cool) {
@@ -5464,7 +5521,7 @@ static void txt_go(unsigned off) {
   tmenu.open = false;
 }
 
-static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigned newkeys) {
+SIZE_OPT static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigned newkeys) {
   if (tmenu.view) {
     // Lists (chapters, bookmarks)
     int mx, my, mw, mh;

@@ -103,6 +103,26 @@ static struct {
 } popup;
 static unsigned franim = 0;
 static unsigned selbarpos;      // Y of the text of the selected row (NOSELBAR: no bar)
+static bool selbar_direct;      // selbarpos is animated already (the cheat list does it)
+
+// Animations (as in the firmware menu): the bar glides to the selected row, the cheat list scrolls
+// smoothly. Positions are in 1/16 pixels, -1: not shown (the next target is taken as is).
+static int bar16 = -1, csel16 = -1, cscr16 = -1;
+static unsigned anim_el;        // Frames since the previous menu frame (up to 6)
+
+static void glide_step(int *cur, int tgt) {
+  if (*cur < 0) {
+    *cur = tgt;
+    return;
+  }
+  for (unsigned f = 0; f < anim_el && *cur != tgt; f++) {
+    const int d = tgt - *cur;
+    if (d > -24 && d < 24)
+      *cur = tgt;
+    else
+      *cur += (d * 5) / 16;
+  }
+}
 
 // Selection bar / list rows, they follow the font pack (12px or 10px glyphs, see font_pack_10px)
 static unsigned row_h = 14;     // Bar height and cheat list row pitch
@@ -749,21 +769,32 @@ void draw_cheats_menu(uint8_t *fb, unsigned framen) {
   }
 
   const unsigned ty0 = LIST_TOP - bar_dy;
-  unsigned off = 4, numdisp = 0;
-  for (unsigned i = 0; i < num_cheats && numdisp < rows; i++) {
+  const int rh16 = row_h * 16;
+  glide_step(&cscr16, soff * rh16);
+  glide_step(&csel16, copt * rh16);
+  const unsigned base = cscr16 / rh16, frac = (cscr16 % rh16) / 16;
+  const int clip0 = ty0, clip1 = SCREEN_HEIGHT;
+  unsigned off = 4;
+  for (unsigned i = 0; i < num_cheats && i <= base + rows; i++) {
     t_cheathdr *e = (t_cheathdr*)(((uint8_t*)cheat_base_addr) + off);
     off += sizeof(t_cheathdr) + e->slen * 4 + e->codelen * 8;
 
-    if (i >= soff) {
-      const unsigned y = ty0 + row_h * numdisp;
+    if (i >= base) {
+      const int y = ty0 + row_h * (i - base) - frac;
+      // Rows partly out of the list are cut (glyph rows outside of it are not drawn)
+      uint16_t m = 0;
+      for (int j = 0; j < 16; j++)
+        if (y + j >= clip0 && y + j < clip1)
+          m |= 1U << j;
+      font_row_mask = m;
       draw_text(e->enabled ? "☑" : "☐", fb, 9, y, HI_COLOR);
       if (copt == i)
         draw_text_ovf_rotate((char*)e->data, fb, 24, y, BAR_X1 - 4 - 24, HI_COLOR);
       else
         draw_text_ovf((char*)e->data, fb, 24, y, BAR_X1 - 4 - 24, HI_COLOR);
-      numdisp++;
     }
   }
+  font_row_mask = 0xFFFF;
 
   // Scroll bar on the right
   if (num_cheats > rows) {
@@ -775,7 +806,8 @@ void draw_cheats_menu(uint8_t *fb, unsigned framen) {
         dup8((i >= pos && i < pos + th) ? HI_COLOR : FG_COLOR);
   }
 
-  selbarpos = ty0 + row_h * (copt - soff);
+  selbarpos = ty0 + (csel16 - cscr16) / 16;
+  selbar_direct = true;
 }
 
 // Walks over the active cheats, produces a cheat table and updates
@@ -1587,7 +1619,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   unsigned hold = 0;       // Frames the current direction keys have been held
   unsigned next_rep = 0;   // Value of hold for the next repeat
   vc_last = REG_VCOUNT;
-  unsigned lastf = vframes;
+  unsigned lastf = vframes, animf = vframes, lastsub = ~0U;
   copt = 0;
   submenu = 0;
   state_slot = num_mem_savestates ? 0 : -1;
@@ -1605,6 +1637,12 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
       render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
     vtick();
     selbarpos = NOSELBAR;
+    selbar_direct = false;
+    anim_el = MIN(vframes - animf, 6);
+    animf = vframes;
+    if (submenu != lastsub)
+      bar16 = csel16 = cscr16 = -1;      // (a new page: no gliding from the previous one)
+    lastsub = submenu;
 
     // Render the current menu
     menudata[submenu].draw_fn(fb, framen);
@@ -1694,7 +1732,16 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
       vtick();
     // Update OAM
     // Selection bar: left end, 13 middle pieces, right end (overlaps the last middle piece)
-    const unsigned bary = selbarpos == NOSELBAR ? NOSELBAR : ((selbarpos + bar_dy) & 0xFF);
+    unsigned bary = NOSELBAR;
+    if (selbarpos == NOSELBAR)
+      bar16 = -1;
+    else {
+      if (selbar_direct)
+        bar16 = selbarpos * 16;
+      else
+        glide_step(&bar16, selbarpos * 16);
+      bary = (bar16 / 16 + bar_dy) & 0xFF;
+    }
     for (unsigned i = 0; i < 15; i++) {
       const unsigned piece = i == 0 ? 1 : i == 14 ? 2 : 0;
       const unsigned x = i == 14 ? BAR_X1 - 16 : BAR_X0 + i * 16;
