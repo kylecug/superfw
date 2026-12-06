@@ -170,8 +170,19 @@ static inline bool defaults_key_held() {
   return ((~REG_KEYINPUT) & KEY_BUTTR) != 0;
 }
 
+// Firmware version right below the boot logo (drawn by rom_boot.S in the middle of the screen).
+static void display_version(void) {
+  char buf[48];
+  npf_snprintf(buf, sizeof(buf), "Version %lu.%lu " CUSTOM_NAME " v%u",
+               (unsigned long)(VERSION_WORD >> 16), (unsigned long)(VERSION_WORD & 0xFFFF), (unsigned)CUSTOM_VERSION);
+  const unsigned x = ((SCREEN_WIDTH - font_width(buf)) / 2) & ~1U;
+  const unsigned y = SCREEN_HEIGHT / 2 + 18;
+  draw_text_idx8_bus16(buf, (uint8_t*)&MEM_VRAM_U8[y * SCREEN_WIDTH + x], SCREEN_WIDTH, 0x5);
+}
+
 static int main_gba() {
   bool use_defaults = defaults_key_held();
+  display_version();
 
   // Setup (if enabled) the SIO in UART mode so we can log stuff.
   #ifdef ENABLE_UART_LOGGING

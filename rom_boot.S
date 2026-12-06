@@ -765,6 +765,15 @@ assets_start:
   .balign 4
   #endif
 
+  #ifdef BUNDLE_FONT10
+  .ascii "GBKT"                                        @ GBK -> Unicode table (text reader), apultra compressed
+  .word (gbkt_end - gbkt_start)
+  gbkt_start:
+    .incbin "res/gbk2uni.bin.comp"
+  gbkt_end:
+  .balign 4
+  #endif
+
   .word 0               @ End of asset list
   .word 0
 assets_end:

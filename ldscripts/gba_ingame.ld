@@ -42,6 +42,13 @@ SECTIONS
     {
         *(.rodata)
         *(.rodata*)
+        /* Unwind tables (64 bit division helpers bring them): they must not end up between this
+           section and .iwram, the loader expects the IWRAM image right at __EWRAM_END__ */
+        *(.ARM.exidx*)
+        /* Big buffers (IWRAM is small): they are part of the binary, all zeros */
+        . = ALIGN(4);
+        *(.ewram)
+        *(.ewram*)
         . = ALIGN(4);
         __EWRAM_END__ = .;
     } > EWRAM

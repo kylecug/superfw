@@ -58,11 +58,14 @@ typedef struct {
   uint32_t savefile_backups;           // Backup count
   char savefile_pattern[256];          // File name (without the .sav) pattern
   char statefile_pattern[256];         // File name (without the .X.state) pattern
+  char guide_file[256];                // Text guide: the ROM path with a .txt extension
 } t_igmenu;
 
 // Built-in assets
-extern const t_igmenu ingame_menu_payload;
-extern const uint32_t ingame_menu_payload_size;
+// The payload is stored compressed (apultra) to save EWRAM, it is unpacked when a game starts.
+// ingame_menu_head holds its first bytes uncompressed (menu_rsize is needed before that).
+extern const uint8_t ingame_menu_payload_comp[];
+extern const t_igmenu ingame_menu_head;
 
 // Savestate structure
 typedef struct {

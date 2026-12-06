@@ -32,6 +32,7 @@
 #include "ingame.h"
 
 #include "directsave.h"
+#include "txtview.h"
 
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
@@ -50,6 +51,7 @@ extern uint32_t scratch_base, scratch_size;      // Space to write snapshots (in
 extern uint32_t spill_addr;                      // Spill buffer that gets reloaded on IGM exit
 extern char savefile_pattern[256];
 extern char savestate_pattern[256];
+extern char guide_file[256];                     // Text guide (.txt next to the ROM)
 
 void reset_game();
 void reset_fw();
@@ -110,6 +112,17 @@ static unsigned bar_dy = 1;     // Bar top - text Y
 #define DIR_KEYS       (KEY_BUTTUP | KEY_BUTTDOWN | KEY_BUTTLEFT | KEY_BUTTRIGHT)
 #define REPEAT_DELAY   18       // Frames a direction is held before it starts repeating
 #define REPEAT_RATE     4       // Frames between repeats
+
+// Frame counter. The timers are stopped while the menu runs and a loop iteration can take more
+// than one frame (the cheat list draws many lines), so the frames are counted by watching VCOUNT
+// wrap around: vtick() runs often enough (less than a frame apart) while rendering and waiting.
+static unsigned vc_last, vframes;
+static inline void vtick(void) {
+  const unsigned v = REG_VCOUNT;
+  if (v < vc_last)
+    vframes++;
+  vc_last = v;
+}
 
 const uint8_t animspd_lut[] = {
   2,    //  8 pix/second
@@ -575,11 +588,13 @@ static void round_box(uint8_t *fb, unsigned l, unsigned r, unsigned t, unsigned 
 }
 
 void draw_text(const char *t, uint8_t *fb, unsigned x, unsigned y, unsigned color) {
+  vtick();
   uint8_t *basept = (uint8_t*)&fb[y * SCREEN_WIDTH + x];
   draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, color);
 }
 
 static void draw_text_ovf(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw, unsigned color) {
+  vtick();
   uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x];
   unsigned twidth = font_width(t);
   if (twidth <= maxw)
@@ -594,6 +609,7 @@ static void draw_text_ovf(const char *t, volatile uint8_t *frame, unsigned x, un
 }
 
 static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw, unsigned color) {
+  vtick();
   uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x];
   unsigned twidth = font_width(t);
   if (twidth <= maxw)
@@ -615,6 +631,7 @@ static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigne
 }
 
 void draw_text_center(const char *t, uint8_t *fb, unsigned x, unsigned y, unsigned color) {
+  vtick();
   unsigned tw = font_width(t);
   unsigned cx = x - tw / 2;
   uint8_t *basept = (uint8_t*)&fb[y * SCREEN_WIDTH + cx];
@@ -637,16 +654,20 @@ void draw_popup(uint8_t *fb) {
   selbarpos = NOSELBAR;   // Disable bar to ensure we do not overdraw
 }
 
+#define MAIN_Y0     34          // Main menu: first row and row pitch (7 entries)
+#define MAIN_DY     17
+
 void draw_main_menu(uint8_t *fb, unsigned framen) {
   bool havess = num_mem_savestates || num_dsk_savestates;
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN0_BACK_GAME],  fb, 24, 36 + 19*0, HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, 36 + 19*1, HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, 36 + 19*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, 36 + 19*3, !havess ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, 36 + 19*4, !has_rtc_support ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, 36 + 19*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN0_BACK_GAME],  fb, 24, MAIN_Y0 + MAIN_DY*0, HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, MAIN_Y0 + MAIN_DY*1, HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, MAIN_Y0 + MAIN_DY*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, MAIN_Y0 + MAIN_DY*3, !havess ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, MAIN_Y0 + MAIN_DY*4, !has_rtc_support ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_Y0 + MAIN_DY*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN6_GUIDE],      fb, 24, MAIN_Y0 + MAIN_DY*6, !guide_file[0] ? SH_COLOR : HI_COLOR);
 
-  selbarpos = 36 + 19*copt;
+  selbarpos = MAIN_Y0 + MAIN_DY*copt;
 }
 
 void draw_reset_menu(uint8_t *fb, unsigned framen) {
@@ -823,7 +844,7 @@ void draw_states_menu(uint8_t *fb, unsigned framen) {
 }
 
 
-enum { MenuMain = 0, MenuReset = 1, MenuSave = 2, MenuSState = 3, MenuRTC = 4, MenuCheats = 5 };
+enum { MenuMain = 0, MenuReset = 1, MenuSave = 2, MenuSState = 3, MenuRTC = 4, MenuCheats = 5, MenuGuide = 6 };
 typedef void(*menu_draw_fn)(uint8_t *fb, unsigned framen);
 typedef void(*menu_key_fn)(uint16_t keyp);
 typedef bool(*menu_action_fn)();
@@ -1129,6 +1150,166 @@ bool action_write_rtc() {
   return false;
 }
 
+
+// ---- Text guide -----------------------------------------------------------------------------------
+// The .txt next to the ROM (UTF-8 only: the firmware menu converts other encodings). It is read
+// from the SD card a window at a time; the lines on screen are laid out when the position changes
+// (the menu redraws every frame, the layout reads the card).
+#define GUIDE_X      6
+#define GUIDE_W      (SCREEN_WIDTH - 12)
+#define GUIDE_ROWS   12
+#define GUIDE_TOP    18          // Top of the first line (the file name line is above, no logo)
+
+static unsigned guide_rows(void) {
+  return (SCREEN_HEIGHT - GUIDE_TOP) / row_h;
+}
+
+// (the buffers live in EWRAM, IWRAM is tiny)
+#define EWRAM_BUF   __attribute__((section(".ewram")))
+static FIL guide_fd EWRAM_BUF;
+static uint8_t guide_win[1024] EWRAM_BUF;                    // Window of the file
+static unsigned guide_woff, guide_wlen;
+static unsigned guide_start, guide_top, guide_next;
+static unsigned guide_lstart[GUIDE_ROWS] EWRAM_BUF;          // Start of each line on screen
+static char guide_lines[GUIDE_ROWS][TXT_LINE_MAX] EWRAM_BUF;
+
+// The SD card interface is only mapped while the file is read: it takes the high 16MB of the
+// ROM address space, where the font may live (it follows the game ROM), and measuring or drawing
+// text with it mapped reads garbage.
+static int guide_getb(unsigned off) {
+  if (off - guide_woff >= guide_wlen) {
+    // Reload the window around off (more before it when going backwards)
+    const unsigned back = off < guide_woff ? sizeof(guide_win) - 128 : 128;
+    const unsigned base = off > back ? off - back : 0;
+    UINT rd = 0;
+    set_supercard_mode(MAPPED_SDRAM, true, true);
+    if (FR_OK != f_lseek(&guide_fd, base) || FR_OK != f_read(&guide_fd, guide_win, sizeof(guide_win), &rd))
+      rd = 0;
+    set_supercard_mode(MAPPED_SDRAM, true, false);
+    guide_woff = base;
+    guide_wlen = rd;
+    if (off - guide_woff >= guide_wlen)
+      return '\n';
+  }
+  return guide_win[off - guide_woff];
+}
+static t_txtsrc guide_src = { guide_getb, 0 };
+
+// Lays out the lines on screen (with the SD interface unmapped, guide_getb maps it to read).
+static void guide_layout(void) {
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+  unsigned p = guide_top;
+  for (unsigned i = 0; i < GUIDE_ROWS; i++) {
+    guide_lstart[i] = p;
+    if (p < guide_src.len && i < guide_rows())
+      p = txt_line(&guide_src, p, GUIDE_W, guide_lines[i]);
+    else
+      guide_lines[i][0] = 0;
+  }
+  guide_next = p;
+}
+
+bool action_guide_menu() {
+  if (!guide_file[0])
+    return false;
+  if (FR_OK != f_open(&guide_fd, guide_file, FA_READ)) {
+    popup.msg = msgs[ingame_menu_lang][IMENU_TXT_NONE];
+    return false;
+  }
+  UINT rd = 0;
+  if (FR_OK != f_read(&guide_fd, guide_win, sizeof(guide_win), &rd))
+    rd = 0;
+  // UTF-16 (BOM) or GBK: the firmware menu converts it
+  if ((rd >= 2 && ((guide_win[0] == 0xFF && guide_win[1] == 0xFE) || (guide_win[0] == 0xFE && guide_win[1] == 0xFF))) ||
+      !txt_is_utf8(guide_win, rd)) {
+    f_close(&guide_fd);
+    popup.msg = msgs[ingame_menu_lang][IMENU_TXT_NOTUTF8];
+    return false;
+  }
+  guide_woff = 0;
+  guide_wlen = rd;
+  guide_src.len = f_size(&guide_fd);
+  guide_start = (rd >= 3 && guide_win[0] == 0xEF && guide_win[1] == 0xBB && guide_win[2] == 0xBF) ? 3 : 0;
+
+  // Back where it was left (the firmware menu reader shares the positions)
+  unsigned pos = txt_pos_load(guide_file);
+  if (pos < guide_start || pos >= guide_src.len)
+    pos = guide_start;
+  while (pos > guide_start && (guide_getb(pos) & 0xC0) == 0x80)
+    pos--;
+  guide_top = pos;
+
+  submenu = MenuGuide;
+  copt = 0;
+  guide_layout();
+  return false;
+}
+
+static void guide_close(void) {
+  set_supercard_mode(MAPPED_SDRAM, true, true);
+  txt_pos_save(guide_file, guide_top);
+  f_close(&guide_fd);
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+}
+
+static unsigned guide_prev(unsigned off) {
+  const unsigned p = txt_prev_line(&guide_src, off, GUIDE_W);
+  return p < guide_start ? guide_start : p;
+}
+
+// Up/down one line, left/right one page, L/R a tenth of the text.
+void guidekey(uint16_t keyp) {
+  const unsigned old = guide_top, rows = guide_rows();
+  if (!(keyp & (DIR_KEYS | KEY_BUTTL | KEY_BUTTR)))
+    return;           // (called every frame)
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+  if (keyp & KEY_BUTTDOWN) {
+    if (guide_next < guide_src.len && rows > 1)
+      guide_top = guide_lstart[1];
+  }
+  else if (keyp & KEY_BUTTUP) {
+    if (guide_top > guide_start)
+      guide_top = guide_prev(guide_top);
+  }
+  else if (keyp & KEY_BUTTRIGHT) {
+    if (guide_next < guide_src.len)
+      guide_top = guide_next;
+  }
+  else if (keyp & KEY_BUTTLEFT) {
+    for (unsigned i = 0; i < rows && guide_top > guide_start; i++)
+      guide_top = guide_prev(guide_top);
+  }
+  else if (keyp & (KEY_BUTTL | KEY_BUTTR)) {
+    const unsigned len = guide_src.len, step = MAX(1U, (len - guide_start) / 10);
+    unsigned t = (keyp & KEY_BUTTL) ? (guide_top > guide_start + step ? guide_top - step : guide_start)
+                                    : MIN(guide_top + step, len ? len - 1 : 0);
+    t = txt_para_start(&guide_src, t, 4096);
+    guide_top = MAX(guide_start, t);
+  }
+  if (guide_top != old)
+    guide_layout();
+}
+
+void draw_guide_menu(uint8_t *fb, unsigned framen) {
+  // Top line: file name and position (instead of the logo), a line below them
+  char pct[8];
+  const unsigned span = guide_src.len > guide_start ? guide_src.len - guide_start : 1;
+  npf_snprintf(pct, sizeof(pct), "%u%%", txt_percent(guide_top - guide_start, span));
+  const unsigned pw = font_width(pct);
+  draw_text_ovf(file_basename(guide_file), fb, GUIDE_X, 0, SCREEN_WIDTH - GUIDE_X - 10 - pw, HI_COLOR);
+  draw_text(pct, fb, SCREEN_WIDTH - GUIDE_X - pw, 0, HI_COLOR);
+  hspan(fb, 15, 4, SCREEN_WIDTH - 4, FG_COLOR);
+
+  const unsigned rows = guide_rows(), ty0 = GUIDE_TOP - bar_dy;
+  for (unsigned i = 0; i < rows; i++)
+    draw_text(guide_lines[i], fb, GUIDE_X, ty0 + row_h * i, HI_COLOR);
+  selbarpos = NOSELBAR;
+}
+
+const menu_action_fn guideacts[] = {
+  NULL,
+};
+
 const menu_action_fn mainacts[] = {
   action_resume_game,
   action_reset_menu,
@@ -1136,6 +1317,7 @@ const menu_action_fn mainacts[] = {
   action_sstate_menu,
   action_rtc_menu,
   action_cheats_menu,
+  action_guide_menu,
 };
 const menu_action_fn resetacts[] = {
   action_reset_game,
@@ -1195,12 +1377,13 @@ typedef struct {
 } t_menu_def;
 
 const t_menu_def menudata [] = {
-  { draw_main_menu,   mainacts,   NULL,   6, NULL,  true },
+  { draw_main_menu,   mainacts,   NULL,   7, NULL,  true },
   { draw_reset_menu,  resetacts,  NULL,   4, NULL,  true },
   { draw_save_menu,   saveacts,   NULL,   4, NULL,  true },
   { draw_states_menu, statesacts, sstkey, 3, NULL,  true },
   { draw_rtc_menu,    rtcacts,    rtckey, 7, NULL, false },
   { draw_cheats_menu, cheatsacts, cheatkey, 0, cheats_cnt, true },
+  { draw_guide_menu,  guideacts,  guidekey, 1, NULL,  true },
 };
 
 // True if the font pack has 10px glyph blocks (the firmware unpacks it when the 10px font is set).
@@ -1338,6 +1521,9 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
 
   uint16_t pk = 0xFFFF;    // Ensure we capture keys completely (avoid bouncing).
   unsigned hold = 0;       // Frames the current direction keys have been held
+  unsigned next_rep = 0;   // Value of hold for the next repeat
+  vc_last = REG_VCOUNT;
+  unsigned lastf = vframes;
   copt = 0;
   submenu = 0;
   state_slot = num_mem_savestates ? 0 : -1;
@@ -1348,8 +1534,12 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     framen ^= 1;
     // Clear the screen & draw logo at the top
     uint8_t *fb = (uint8_t*)&MEM_VRAM_U8[0xA000 * framen];
+    vtick();
     fast_mem_clr_256((uint16_t*)fb, dup16(dup8(BG_COLOR)), SCREEN_WIDTH * SCREEN_HEIGHT);
-    render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
+    vtick();
+    if (submenu != MenuGuide)
+      render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
+    vtick();
     selbarpos = NOSELBAR;
 
     // Render the current menu
@@ -1362,15 +1552,22 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     // Process input
     uint16_t k = ~REG_KEYINPUT;
     uint16_t pressed = k & ~pk;
-    // Holding a direction repeats it
+    // Holding a direction repeats it (timed in frames, whatever long the rendering takes)
+    vtick();
+    const unsigned elapsed = vframes - lastf;
+    lastf = vframes;
     bool repeated = false;
     if ((k & DIR_KEYS) && (k & DIR_KEYS) == (pk & DIR_KEYS)) {
-      if (++hold >= REPEAT_DELAY && !((hold - REPEAT_DELAY) % REPEAT_RATE)) {
+      hold += elapsed;
+      if (hold >= next_rep) {
         pressed |= k & DIR_KEYS;
         repeated = true;
+        next_rep = hold + REPEAT_RATE;
       }
-    } else
+    } else {
       hold = 0;
+      next_rep = REPEAT_DELAY;
+    }
     pk = k;
     if (popup.msg) {
       if (pressed & (KEY_BUTTA | KEY_BUTTB)) {
@@ -1386,7 +1583,11 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
       else if (!repeated && (pressed & (KEY_BUTTLEFT | KEY_BUTTRIGHT)))
         popup.opt ^= 1;
     } else {
-      if (submenu != 0 && pressed & KEY_BUTTB) {
+      if (pressed & KEY_BUTTB) {
+        if (submenu == MenuMain)
+          break;            // Back to the game
+        if (submenu == MenuGuide)
+          guide_close();    // (remembers the reading position)
         submenu = 0;
         copt = 0;
       }
@@ -1425,7 +1626,8 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     }
 
     // Wait for VBlank (with some leeway)
-    while ((REG_VCOUNT & ~7) != 160);
+    while ((REG_VCOUNT & ~7) != 160)
+      vtick();
     // Update OAM
     // Selection bar: left end, 13 middle pieces, right end (overlaps the last middle piece)
     const unsigned bary = selbarpos == NOSELBAR ? NOSELBAR : ((selbarpos + bar_dy) & 0xFF);

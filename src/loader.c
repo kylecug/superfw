@@ -112,14 +112,16 @@ void fix_gba_header(volatile uint16_t *header) {
   header[0xBC / 2] = (-(0x19+crc)) << 8 | header[0xBC / 2];
 }
 
+_Static_assert(__builtin_offsetof(t_igmenu, menu_rsize) + 4 <= 256, "menu_rsize must be in ingamemenu.head");
+
 // Loads the in-game menu at the desired address and size (returns success).
 // addr must be 4 byte aligned.
 void load_ingame_menu(
   uint32_t base_addr, uint32_t total_size, bool useds,
-  const char* savefn, const char* statefn,
+  const char* romfn, const char* savefn, const char* statefn,
   bool rtc_patches, unsigned cheats
 ) {
-  const unsigned menu_size = ingame_menu_payload.menu_rsize;
+  const unsigned menu_size = ingame_menu_head.menu_rsize;
   const unsigned fontsz = font_block_size();
 
   set_supercard_mode(MAPPED_SDRAM, true, false);
@@ -131,9 +133,9 @@ void load_ingame_menu(
   // Copy fonts, and cheats (appended right after the cheat buffer)
   memmove32(&ptr[menu_size], font_ptr, fontsz + cheats);
 
-  // Copy the in-game-menu payload from rodata
+  // Unpack the in-game-menu payload (stored compressed in rodata)
   t_igmenu *igm = (t_igmenu*)base_addr;
-  memcpy32(ptr, &ingame_menu_payload, ingame_menu_payload_size);
+  apunpack16(ingame_menu_payload_comp, ptr);
 
   // Decode the start instruction, calculate branch target.
   uint16_t hotk = hotkey_list[hotkey_combo].mask;
@@ -167,6 +169,15 @@ void load_ingame_menu(
     memset32(igm->savefile_pattern, 0, sizeof(igm->savefile_pattern));
 
   memcpy32(igm->statefile_pattern, statefn, sizeof(igm->statefile_pattern));
+
+  // The text guide of the game is the .txt with the same name, in the same directory
+  char guide[sizeof(igm->guide_file)];
+  memset(guide, 0, sizeof(guide));
+  if (romfn && strlen(romfn) + 4 < sizeof(guide)) {
+    strcpy(guide, romfn);
+    replace_extension(guide, ".txt");
+  }
+  memcpy32(igm->guide_file, guide, sizeof(igm->guide_file));
 
   set_supercard_mode(MAPPED_SDRAM, true, true);
 }
@@ -224,7 +235,7 @@ unsigned load_gba_rom(
   bool use_rtc_patches = rtcinfo != NULL;
 
   // Determine how much ROM space we need for the IGM and DirSav payloads
-  const unsigned igm_reqsz = ingame_menu_payload.menu_rsize + font_block_size();
+  const unsigned igm_reqsz = ingame_menu_head.menu_rsize + font_block_size();
   // Round it up, reserve ~1KB after the ROM for patches.
   // 32MiB games cannot generate patches beyond the end.
   const unsigned romrsize = ROUND_UP2(fs, 1024) + (fs < MAX_GBA_ROM_SIZE ? 1024 : 0);
@@ -264,7 +275,7 @@ unsigned load_gba_rom(
   if (ingame_menu) {
     char sfn[MAX_FN_LEN];
     savestate_filename_calc(fn, sfn);
-    load_ingame_menu(igm_addr, igm_space, dsinfo, savefn, sfn, use_rtc_patches, cheats);
+    load_ingame_menu(igm_addr, igm_space, dsinfo, fn, savefn, sfn, use_rtc_patches, cheats);
   }
 
   // Proceed to load the ROM
@@ -496,7 +507,7 @@ unsigned launch_gba_nor(
   if (ingame_menu) {
     char sfn[MAX_FN_LEN];
     savestate_filename_calc(romfn, sfn);
-    load_ingame_menu(igm_addr, igm_space, dsinfo, savefn, sfn, use_rtc_patches, cheats);
+    load_ingame_menu(igm_addr, igm_space, dsinfo, romfn, savefn, sfn, use_rtc_patches, cheats);
   }
 
   if (dsinfo)

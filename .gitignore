@@ -8,3 +8,5 @@ src/autogen/*
 *.gcno
 *.info
 *.i
+res/gbk2uni.bin
+*.head

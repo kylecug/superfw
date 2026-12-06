@@ -36,7 +36,8 @@
 .balign 4
 
 // In-game menu assets
-DEF_ASSET(ingame_menu_payload, "ingamemenu.payload")
+DEF_ASSET(ingame_menu_payload_comp, "ingamemenu.payload.comp")
+DEF_ASSET(ingame_menu_head, "ingamemenu.head")
 
 // Direct save payload
 DEF_ASSET(directsave_payload, "directsave.payload")

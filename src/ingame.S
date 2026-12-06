@@ -73,11 +73,13 @@
 .globl spill_addr
 .globl savefile_pattern
 .globl savestate_pattern
+.globl guide_file
 
 def_symbol(ingame_menu):
   // Writes address 0x03007ffc (actually mirror 0x03fffffc) with the ingame
   // menu address (following routine). Resumes ROM startup execution.
-  adr r0, ingame_menu_entrypoint_nocheats
+  // (adrl: two instructions, the entry point is too far for adr; still 8 startup instructions)
+  adrl r0, ingame_menu_entrypoint_nocheats
   mov r1, $0x04000000
   str r0, [r1, #-4]
 
@@ -85,7 +87,6 @@ def_symbol(ingame_menu):
   mov r0, $0x08000000
   ldr pc, [r0, #0xB8]          // Reserved area, contains start address.
 
-  nop
   nop
   nop
 
@@ -127,6 +128,7 @@ savefile_backups:      .word 0x0    // Fill the number of backups to preserve.
 
 savefile_pattern:      .fill 256, 1, 0          // File name pattern (NULL terminated)
 savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL terminated)
+guide_file:            .fill 256, 1, 0          // Text guide: the .txt next to the ROM (NULL terminated)
 
 
 // Necessary handlers for the SC driver

@@ -2,7 +2,7 @@
 VERSION_WORD := 0x00000017
 # Fork name and revision, shown after the upstream version (upstream 0.23 -> "0.23 Long v14"). Display only.
 CUSTOM_NAME := Long
-CUSTOM_VERSION := 22
+CUSTOM_VERSION := 29
 VERSION_SLUG_WORD := $(shell git rev-parse --short=8 HEAD || echo FFFFFFFF)
 
 PREFIX		:= arm-none-eabi-
@@ -32,7 +32,7 @@ else ifeq ($(BOARD),sd)
 else ifeq ($(BOARD),chis)
   GLOBAL_DEFINES += -DSUPPORT_NORGAMES -DSUPERCHIS_IO -DFONTS_EXT -DBUNDLE_FONT10
   # Second (smaller) font, compressed, picked in the settings (see rom_boot.S)
-  BIFONTFILES = res/fonts-ext-10px.pack.comp
+  BIFONTFILES = res/fonts-ext-10px.pack.comp res/gbk2uni.bin.comp
   BUNDLE_GBC_EMULATOR = 1
   BUNDLE_OTHER_EMULATORS = 1
   # Can't be over 2MiB (hardlimit)
@@ -124,6 +124,7 @@ DIRECTSAVEFILES=src/directsaver.S \
 
 MENUFILES=src/ingame.S \
           src/ingame_menu.c \
+          src/txtview.c \
           src/cimpl.c \
           src/fonts/font_render.c \
           src/save.c \
@@ -147,6 +148,7 @@ INFILES=src/gba_ewram_crt0.S \
         src/patcher.c \
         src/patches.S \
         src/menu.c \
+        src/txtview.c \
         src/recent.c \
         src/cheats.c \
         src/flash.c \
@@ -178,7 +180,7 @@ all:	$(FWBINFILES) $(BIEMUFILES) $(BIFONTFILES) directsave.payload ingame_trampo
 	# Fix the header/checksum.
 	./tools/fw-fixer.py superfw.gba
 
-firmware.ewram.gba: $(INFILES) ingamemenu.payload superfw.dldi.payload directsave.payload ingame_trampoline.payload src/autogen/sighash.h src/autogen/messages_data.h ldscripts/gba_ewram.ld.i
+firmware.ewram.gba: $(INFILES) ingamemenu.payload.comp ingamemenu.head superfw.dldi.payload directsave.payload ingame_trampoline.payload src/autogen/sighash.h src/autogen/messages_data.h ldscripts/gba_ewram.ld.i
 	# Build the actual firmware image
 	$(CC) $(CFLAGS) -o firmware.ewram.elf $(INFILES) -T ldscripts/gba_ewram.ld.i -nostartfiles -Wl,-Map=firmware.ewram.map -Wl,--print-memory-usage -fno-builtin
 	$(OBJCOPY) --output-target=binary firmware.ewram.elf firmware.ewram.gba
@@ -199,6 +201,13 @@ ingamemenu.payload:	$(MENUFILES) src/autogen/menu_messages.h
 	$(CC) $(INGAME_CFLAGS) -o ingamemenu.elf $(MENUFILES) -T ldscripts/gba_ingame.ld \
 			-nostartfiles -fno-builtin -Wl,-Map=firmware.ingame.map -Wl,--print-memory-usage
 	$(OBJCOPY) --output-target=binary ingamemenu.elf ingamemenu.payload
+
+# The in-game menu is stored compressed; its first bytes (header with menu_rsize) also uncompressed
+ingamemenu.payload.comp:	ingamemenu.payload apultra.elf
+	./apultra.elf $< $@
+
+ingamemenu.head:	ingamemenu.payload
+	head -c 256 $< > $@
 
 ingame_trampoline.payload:	src/ingame_trampoline.S
 	$(CC) $(BASEFLAGS) -nostartfiles -T ldscripts/gba_ingametramp.ld -o ingame_trampoline.elf src/ingame_trampoline.S
@@ -225,6 +234,13 @@ firmware.ewram.gba.comp:	firmware.ewram.gba ./upkr.elf
 %.pack.comp:	%.pack apultra.elf
 	./apultra.elf $< $@
 
+# GBK -> Unicode table of the text reader
+res/gbk2uni.bin:	tools/gbk-table.py
+	./tools/gbk-table.py $@
+
+res/gbk2uni.bin.comp:	res/gbk2uni.bin apultra.elf
+	./apultra.elf $< $@
+
 %.ld.i:	%.ld
 	cpp $< -o $@
 
@@ -235,5 +251,5 @@ upkr.elf:	tools/upkr.cc
 	g++ -o $@ $< -O3 -ffast-math
 
 clean:
-	rm -f ldscripts/*.i *.gba *.elf *.payload *.map res/*.comp emu/*.comp *.comp src/autogen/*
+	rm -f ldscripts/*.i *.gba *.elf *.payload *.head *.map res/*.comp res/gbk2uni.bin emu/*.comp *.comp src/autogen/*
 

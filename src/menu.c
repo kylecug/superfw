@@ -27,6 +27,7 @@
 #include "util.h"
 #include "utf_util.h"
 #include "fonts/font_render.h"
+#include "txtview.h"
 #include "nanoprintf.h"
 #include "messages.h"
 #include "save.h"
@@ -76,6 +77,7 @@ enum {
   POPUP_GBA_NORWRITE,          // Write a GBA ROM to NOR
   POPUP_GBA_NORLOAD,           // Launch a NOR game
 #endif
+  POPUP_TEXT,                  // Text reader (.txt files)
   POPUP_SYSTEM,                // START window: settings groups, tools and info (tabs, L/R switch)
 };
 
@@ -344,6 +346,7 @@ enum {
 #ifdef SUPPORT_NORGAMES
   FiMgrWriteNOR,
 #endif
+  FiMgrToUTF8,      // (only shown for .txt files, it must be the last one)
   FiMgrCNT
 };
 
@@ -741,7 +744,7 @@ static const t_patch * get_game_patch(const t_load_gba_info *info) {
 bool ingame_menu_avail_sdram(const t_load_gba_info *info) {
   const t_patch *p = get_game_patch(info);
   // Necessary size to load the IGM (+fonts +cheats)
-  const unsigned igm_reqsz = ROUND_UP2(ingame_menu_payload.menu_rsize + font_block_size() + spop.p.load.l.cheats_size, 1024);
+  const unsigned igm_reqsz = ROUND_UP2(ingame_menu_head.menu_rsize + font_block_size() + spop.p.load.l.cheats_size, 1024);
 
   // If the ROM is too big, must use some hole to load the menu.
   if (info->romfs > MAX_GBA_ROM_SIZE - igm_reqsz) {
@@ -1238,6 +1241,264 @@ static void fwchoice_callback(bool flash) {
     browser_open_gba(fwchoice_fn, fwchoice_size, true);    // Chain load
 }
 
+// ---- Text reader ---------------------------------------------------------------------------------
+// .txt files open in a full screen reader. The file is loaded as UTF-8 into the high scratch area of
+// the SDRAM (unused while the menu runs); GBK and UTF-16 files are converted while loading, with
+// the GBK table (a bundled asset) unpacked at the start of that area when it is needed.
+#define TXT_GBKTAB      ((volatile uint16_t*)ROM_HISCRATCH_U8)
+#define TXT_BUF         (ROM_HISCRATCH_U8 + 0x10000)
+#define TXT_MAXLEN      (10*1024*1024)
+#define TXT_X           4
+
+enum { TxtUTF8 = 0, TxtUTF16LE, TxtUTF16BE, TxtGBK };
+
+static struct {
+  char path[MAX_FN_LEN];
+  int enc;            // Encoding of the file (TxtUTF8...)
+  unsigned len;       // Bytes of text
+  unsigned start;     // First byte (after an UTF-8 BOM)
+  unsigned top;       // Start of the first line on screen
+  unsigned next;      // Start of the line after the last one on screen
+} txt;
+
+static int txt_getb(unsigned off) {
+  return TXT_BUF[off];
+}
+
+// The high 16MB of the SDRAM (where the text is) can only be accessed with the SD card interface
+// unmapped (it takes that address space): no file access in between.
+static inline void txt_mem(bool on) {
+  set_supercard_mode(MAPPED_SDRAM, true, !on);
+}
+static t_txtsrc txt_src = { txt_getb, 0 };
+
+static uint8_t txt_rot = 0;            // Clockwise quarter turns (0..3)
+static uint8_t txt_space = 1;          // Line spacing (txt_space_px)
+static bool txt_night = false;         // Light text on a dark page
+static uint8_t txt_auto = 0;           // Auto page turn (txt_auto_s)
+static unsigned txt_autot;             // frame_count of the last page turn (or key)
+static const int8_t txt_space_px[4] = { -1, 0, 2, 4 };
+static const uint8_t txt_auto_s[5] = { 0, 5, 10, 20, 30 };
+// The line buffer lives in unused sprite VRAM (after the icons, before the selector tile at the
+// end): EWRAM and IWRAM are full. VRAM takes 16 bit writes only.
+#define txt_lbuf        ((uint8_t*)(MEM_VRAM_OBJS + 0x2000))
+static uint8_t c_bg, c_bar, c_txt, c_hi;     // Colors of the page
+
+// Menu state
+enum { TmRot, TmSpace, TmNight, TmAuto, TmJump, TmChap, TmMarks, TmCNT };
+static struct {
+  bool open;
+  uint8_t view;        // 0: menu, 1: chapters, 2: bookmarks
+  uint8_t sel;         // Menu row
+  uint8_t pct;         // "Go to" value
+  int lsel, lscr;      // List views: selection and first row
+} tmenu;
+
+// Chapters (found by txt_scan_chapters), stored in the scratch SDRAM after the text
+#define TXT_CHAP        ((volatile uint32_t*)(ROM_HISCRATCH_U8 + 0xB00000))
+#define TXT_CHAP_MAX    4096
+static int txt_nchap = -1;             // -1: not looked for yet
+
+// Bookmarks of the current file
+#define TXT_NMARKS      8
+#define TXTMARKS_FILE   "/.superfw/txtmarks.bin"
+#define TXTMARKS_RECS   64
+typedef struct {
+  uint32_t hash, cnt, off[TXT_NMARKS];
+} t_txtmarks;
+static t_txtmarks txt_marks;
+
+static void show_loading(void);
+static void show_toast(const char *msg);
+
+// Output of the conversion: SDRAM takes 16 bit writes only, it goes through a small buffer.
+static struct {
+  uint8_t buf[512];
+  unsigned n, pos;
+  bool full;
+} txw;
+
+static void txw_flush(void) {
+  for (unsigned i = 0; i < txw.n; i += 2)
+    *(volatile uint16_t*)&TXT_BUF[txw.pos + i] = txw.buf[i] | (i + 1 < txw.n ? txw.buf[i + 1] << 8 : 0);
+  txw.pos += txw.n;
+  txw.n = 0;
+}
+
+static void txw_put(unsigned b) {
+  if (txw.pos + txw.n >= TXT_MAXLEN) {
+    txw.full = true;
+    return;
+  }
+  txw.buf[txw.n++] = b;
+  if (txw.n == sizeof(txw.buf))
+    txw_flush();
+}
+
+static void txw_cp(unsigned cp) {
+  if (cp < 0x80)
+    txw_put(cp);
+  else if (cp < 0x800) {
+    txw_put(0xC0 | (cp >> 6));
+    txw_put(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    txw_put(0xE0 | (cp >> 12));
+    txw_put(0x80 | ((cp >> 6) & 0x3F));
+    txw_put(0x80 | (cp & 0x3F));
+  } else {
+    txw_put(0xF0 | (cp >> 18));
+    txw_put(0x80 | ((cp >> 12) & 0x3F));
+    txw_put(0x80 | ((cp >> 6) & 0x3F));
+    txw_put(0x80 | (cp & 0x3F));
+  }
+}
+
+// Loads a text file into TXT_BUF as UTF-8 (the encoding is detected: a BOM means UTF-16 or UTF-8,
+// otherwise it is UTF-8 if it looks like it, GBK if not). Returns the encoding, -1 on errors.
+static int txt_load(const char *fn, unsigned *len, bool *trunc) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, fn, FA_READ))
+    return -1;
+  uint8_t in[1024];
+  UINT rd;
+  if (FR_OK != f_read(&fd, in, sizeof(in), &rd)) {
+    f_close(&fd);
+    return -1;
+  }
+  const int enc = (rd >= 2 && in[0] == 0xFF && in[1] == 0xFE) ? TxtUTF16LE :
+                  (rd >= 2 && in[0] == 0xFE && in[1] == 0xFF) ? TxtUTF16BE :
+                  txt_is_utf8(in, rd) ? TxtUTF8 : TxtGBK;
+  if (enc == TxtGBK) {
+    // (unpacked every time: loading a ROM can overwrite the scratch area). The assets live in
+    // the high 16MB too: the SD interface must be unmapped to even look them up.
+    txt_mem(true);
+    const void *tab = get_vfile_ptr("GBKT");
+    if (tab)
+      apunpack16((const uint8_t*)tab, (uint8_t*)TXT_GBKTAB);
+    txt_mem(false);
+    if (!tab) {
+      f_close(&fd);
+      return -1;
+    }
+  }
+
+  txw.n = txw.pos = 0;
+  txw.full = false;
+  unsigned skip = (enc == TxtUTF16LE || enc == TxtUTF16BE) ? 2 : 0;    // (BOM)
+  unsigned lead = 0, first = 0, half = 0, hisur = 0;
+  if (enc == TxtUTF8) {
+    // UTF-8 needs no conversion: whole chunks go to the SDRAM (16 bit copies, the chunks are even)
+    unsigned pos = 0;
+    while (rd && pos + rd <= TXT_MAXLEN) {
+      txt_mem(true);
+      dma_memcpy16(&TXT_BUF[pos], in, (rd + 1) / 2);
+      txt_mem(false);
+      pos += rd;
+      if (FR_OK != f_read(&fd, in, sizeof(in), &rd))
+        rd = 0;
+    }
+    f_close(&fd);
+    *trunc = rd != 0;
+    *len = pos;
+    return enc;
+  }
+
+  while (rd && !txw.full) {
+    txt_mem(true);
+    for (unsigned i = skip; i < rd; i++) {
+      const unsigned b = in[i];
+      if (enc == TxtUTF8)
+        txw_put(b);
+      else if (enc == TxtGBK) {
+        if (lead) {
+          const unsigned cp = (b >= 0x40 && b <= 0xFE && b != 0x7F) ? TXT_GBKTAB[(lead - 0x81) * 191 + (b - 0x40)] : 0;
+          lead = 0;
+          if (cp)
+            txw_cp(cp);
+          else {
+            txw_put('?');
+            if (b < 0x80)
+              txw_put(b);     // (a broken pair: keep the line breaks and such)
+          }
+        }
+        else if (b < 0x80)
+          txw_put(b);
+        else if (b == 0x80)
+          txw_cp(0x20AC);
+        else if (b == 0xFF)
+          txw_put('?');
+        else
+          lead = b;
+      }
+      else {
+        if (!half) {
+          first = b;
+          half = 1;
+          continue;
+        }
+        half = 0;
+        const unsigned u = (enc == TxtUTF16LE) ? (first | (b << 8)) : ((first << 8) | b);
+        if (u >= 0xD800 && u < 0xDC00)
+          hisur = u;
+        else if (u >= 0xDC00 && u < 0xE000) {
+          if (hisur)
+            txw_cp(0x10000 + ((hisur - 0xD800) << 10) + (u - 0xDC00));
+          hisur = 0;
+        } else {
+          hisur = 0;
+          txw_cp(u);
+        }
+      }
+    }
+    txt_mem(false);
+    skip = 0;
+    if (FR_OK != f_read(&fd, in, sizeof(in), &rd))
+      rd = 0;
+  }
+  f_close(&fd);
+  *trunc = txw.full;
+  *len = txw.pos + txw.n;
+  txt_mem(true);
+  txw_flush();
+  txt_mem(false);
+  return enc;
+}
+
+static void text_open(const char *fn) {
+  show_loading();
+  unsigned len;
+  bool trunc;
+  const int enc = txt_load(fn, &len, &trunc);
+  if (enc < 0) {
+    spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
+    return;
+  }
+  strbcpy(txt.path, fn, sizeof(txt.path));
+  txt.enc = enc;
+  txt.len = len;
+  txt_src.len = len;
+  insert_recent_flush(fn, FLAG_RECENT_SD);     // (it shows up in the recent tab too)
+  // Back where it was left the last time
+  unsigned pos = txt_pos_load(fn);
+  txt_mem(true);
+  txt.start = (enc == TxtUTF8 && len >= 3 && TXT_BUF[0] == 0xEF && TXT_BUF[1] == 0xBB && TXT_BUF[2] == 0xBF) ? 3 : 0;
+  if (pos < txt.start || pos >= len)
+    pos = txt.start;
+  while (pos > txt.start && (TXT_BUF[pos] & 0xC0) == 0x80)
+    pos--;
+  txt_mem(false);
+  txt.top = txt.next = pos;
+  txt_nchap = -1;               // (chapters are looked for when asked)
+  tmenu.open = false;
+  txt_autot = frame_count;
+  spop.pop_num = POPUP_TEXT;
+  spop.anim = 0;
+}
+
+static void text_close(void) {
+  txt_pos_save(txt.path, txt.top);
+}
+
 NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   const char *ext = find_extension(fn);
   if (ext && !strcasecmp(ext, "gba"))
@@ -1248,6 +1509,8 @@ NOINLINE static void browser_open(const char *fn, uint32_t fs) {
     spop.selector = SavMAX;
     strbcpy(spop.p.savopt.savfn, fn, sizeof(spop.p.savopt.savfn));
   }
+  else if (ext && !strcasecmp(ext, "txt"))
+    text_open(fn);
   else if (ext && !strcasecmp(ext, "fw")) {
     // Ask what to do with it: chain load (default button) or flash.
     strbcpy(fwchoice_fn, fn, sizeof(fwchoice_fn));
@@ -1409,9 +1672,22 @@ static inline void render_icon(unsigned x, unsigned y, unsigned iconn) {
   fobjs[objnum++] = (t_oamobj){x, y, 8*iconn };
 }
 
-// Selection bar of the option pages of the pop-ups (L/R switch pages), 18 pixels per option.
+// Game pop-ups (load a GBA ROM, write to / launch from NOR): a window on top of the page with
+// L/R switched pages (info, options).
+#define GP_L        10
+#define GP_R        230
+#define GP_T        32
+#define GP_B        (GP_T + 112)
+#define GP_ROW(i)   (GP_T + 20 + (i) * 14)      // Text of the option rows
+#define GP_HELP     (GP_T + 93)                 // Help line
+#define GP_VX       170                         // Center of the value column
+#define GP_LX       (GP_L + 8)                  // Labels
+#define GP_LW       (GP_VX - 44 - GP_LX)
+#define GP_TW       (GP_R - GP_L - 16)          // Width of centered texts
+
+// Selection bar of the option pages of the pop-ups.
 static void popup_selbar(volatile uint8_t *frame, unsigned selector) {
-  round_fill(frame, 8, 43 + selector * 18, 224, 18, SEL_COLOR, false);
+  round_fill(frame, GP_L + 4, GP_ROW(selector) + 1, GP_R - GP_L - 8, 14, SEL_COLOR, false);
 }
 
 static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
@@ -1556,6 +1832,26 @@ static void draw_central_text_ovf(const char *t, volatile uint8_t *frame, unsign
   }
 }
 
+// Number of lines draw_central_text_wrapped() takes for a text.
+static unsigned wrapped_lines(const char *t, unsigned maxw) {
+  unsigned n = 0;
+  while (*t) {
+    unsigned outw, cnt = font_width_cap_space(t, maxw, &outw);
+    if (!cnt) {
+      cnt = font_width_cap(t, maxw);
+      if (!cnt)
+        cnt = utf8_chlen(t);
+    }
+    if (cnt > 127)
+      cnt = 127;
+    t += cnt;
+    while (*t == ' ')
+      t++;
+    n++;
+  }
+  return n;
+}
+
 static void draw_central_text_wrapped(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw) {
   while (*t) {
     char tmp[128];
@@ -1595,11 +1891,12 @@ static void draw_central_text_wrapped(const char *t, volatile uint8_t *frame, un
 #define CW_BOTTOM   158
 #define CW_CX       144
 #define CW_ROWH     14                          // Row pitch: 12 pixel high bars plus 2 pixels of gap
-#define CW_ROWS     7                           // Visible rows
-// System window (START): a row of tabs (settings groups, tools, info), the rows and a help bar
-#define SYS_LEFT    4
+#define CW_ROWS     6                           // Visible rows
+// System window (START): a row of tabs (settings groups, tools, info), the rows and a help bar.
+// A small window in the bottom right corner (it pops up from there).
+#define SYS_LEFT    48
 #define SYS_CX      ((SYS_LEFT + CW_RIGHT) / 2)
-#define SW_TOP      24
+#define SW_TOP      (CW_BOTTOM - 36 - CW_ROWS * CW_ROWH)
 #define SW_TAB_Y    (SW_TOP + 2)
 #define SW_TAB_H    14
 #define SW_ROW0Y    (SW_TAB_Y + SW_TAB_H + 2)
@@ -1954,21 +2251,34 @@ void render_browser(volatile uint8_t *frame) {
   render_topbar_info(frame, smenu.browser.cpath);
 }
 
+// Windows of the firmware flashing, save file and RTC pop-ups (on top of the page).
+#define FW_L        20
+#define FW_R        220
+#define FW_T        40
+#define FW_B        (FW_T + 96)
+#define SV_L        30
+#define SV_R        210
+#define SV_T        34
+#define SV_B        (SV_T + 108)
+#define RT_L        40
+#define RT_R        200
+#define RT_T        50
+#define RT_B        (RT_T + 78)
+
 void render_fw_flash_popup(volatile uint8_t *frame) {
-  // Render a box to give a pop-up feeling
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
+  box_clipped(frame, FW_L, FW_R, FW_T, FW_B, FG_COLOR, BG_COLOR);
 
-  draw_central_text(msgs[lang_id][MSG_FWUPD_MENU], frame, 120, 30);
+  draw_central_text(msgs[lang_id][MSG_FWUPD_MENU], frame, 120, FW_T + 6);
 
-  draw_box_outline(frame, 16, 224, 64, 92, FG_COLOR);
+  draw_box_outline(frame, FW_L + 10, FW_R - 10, FW_T + 26, FW_T + 50, FG_COLOR);
   if (spop.p.update.issfw) {
     char tmp[32];
     npf_snprintf(tmp, sizeof(tmp), "SuperFW (ver %lu.%lu)",
                  spop.p.update.superfw_ver >> 16,
                  spop.p.update.superfw_ver & 0xFFFF);
-    draw_central_text(tmp, frame, 120, 70);
+    draw_central_text(tmp, frame, 120, FW_T + 30);
   } else {
-    draw_central_text(msgs[lang_id][MSG_FWUPD_UNK], frame, 120, 70);
+    draw_central_text(msgs[lang_id][MSG_FWUPD_UNK], frame, 120, FW_T + 30);
   }
 
   const char *smsg[] = {
@@ -1979,41 +2289,38 @@ void render_fw_flash_popup(volatile uint8_t *frame) {
     msgs[lang_id][MSG_FWUPD_PROGRAM],
   };
 
-  draw_central_text(smsg[spop.p.update.curr_state], frame, 120, 120);
+  draw_central_text(smsg[spop.p.update.curr_state], frame, 120, FW_T + 66);
 }
 
 void render_sav_menu_popup(volatile uint8_t *frame) {
-  // Render a box to give a pop-up feeling
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
+  box_clipped(frame, SV_L, SV_R, SV_T, SV_B, FG_COLOR, BG_COLOR);
 
-  for (unsigned i = 0; i < 3; i++) {
-    draw_button_box(frame, 20, 220, 32 + 28 * i, 32 + 28 * i + 20, spop.selector == i);
-    draw_central_text(msgs[lang_id][MSG_SAVOPT_OPT0 + i], frame, 120, 34 + 28 * i);
+  for (unsigned i = 0; i < 4; i++) {
+    const int y = SV_T + 8 + 24 * i;
+    draw_button_box(frame, SV_L + 10, SV_R - 10, y, y + 20, spop.selector == i);
+    draw_central_text(msgs[lang_id][i < 3 ? MSG_SAVOPT_OPT0 + i : MSG_CANCEL], frame, 120, y + 2);
   }
-  draw_button_box(frame, 20, 220, 124, 144, spop.selector == SavQuit);
-  draw_central_text(msgs[lang_id][MSG_CANCEL], frame, 120, 126);
 }
 
 static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
                                bool issf, const char *gcode, uint8_t ver, int save_type) {
   char tmp[64];
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_MINFO], frame, SCREEN_WIDTH/2, 23);
+  draw_central_text(msgs[lang_id][MSG_GBALOAD_MINFO], frame, SCREEN_WIDTH/2, GP_T + 3);
 
   const char *romname = file_basename(dispname);
   unsigned twidth = font_width(romname);
-  if (twidth > SCREEN_WIDTH - 20)
-    draw_text_ovf_rotate(romname, frame, 10, 52,
-                         SCREEN_WIDTH - 20, &spop.anim);
+  if (twidth > GP_TW)
+    draw_text_ovf_rotate(romname, frame, GP_LX, GP_T + 22, GP_TW, &spop.anim);
   else
-    draw_central_text_ovf(romname, frame, SCREEN_WIDTH/2, 52, SCREEN_WIDTH - 20);
+    draw_central_text_ovf(romname, frame, SCREEN_WIDTH/2, GP_T + 22, GP_TW);
 
   npf_snprintf(tmp, sizeof(tmp), msgs[lang_id][MSG_LOADINFO_GAME], gcode, ver);
-  draw_central_text_ovf(tmp, frame, SCREEN_WIDTH/2, 82, SCREEN_WIDTH - 20);
+  draw_central_text_ovf(tmp, frame, SCREEN_WIDTH/2, GP_T + 42, GP_TW);
 
   if (save_type < 0)
-    draw_central_text_ovf(msgs[lang_id][MSG_LOADINFO_UNKW], frame, SCREEN_WIDTH/2, 102, SCREEN_WIDTH - 20);
+    draw_central_text_ovf(msgs[lang_id][MSG_LOADINFO_UNKW], frame, SCREEN_WIDTH/2, GP_T + 60, GP_TW);
   else if (issf)
-    draw_central_text_ovf("SuperFW firmware", frame, SCREEN_WIDTH/2, 102, SCREEN_WIDTH - 20);
+    draw_central_text_ovf("SuperFW firmware", frame, SCREEN_WIDTH/2, GP_T + 60, GP_TW);
   else {
     const char *stype[] = {
       msgs[lang_id][MSG_SAVETYPE_NONE],       // SaveTypeNone
@@ -2033,26 +2340,26 @@ static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
     };
 
     npf_snprintf(tmp, sizeof(tmp), msgs[lang_id][MSG_LOADINFO_SAVE], stype[save_type], ssize[save_type]);
-    draw_central_text_ovf(tmp, frame, SCREEN_WIDTH/2, 102, SCREEN_WIDTH - 20);
+    draw_central_text_ovf(tmp, frame, SCREEN_WIDTH/2, GP_T + 60, GP_TW);
   }
 
-  draw_box_full(frame, 20, 220, 132, 152, FG_COLOR, HI_COLOR);
+  draw_box_full(frame, GP_L + 10, GP_R - 10, GP_T + 82, GP_T + 102, FG_COLOR, HI_COLOR);
 }
 
 static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_gba_info *info, int selector) {
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_MPATCH], frame, SCREEN_WIDTH/2, 23);
-  draw_text_ovf(msgs[lang_id][MSG_DEFS_PATCH], frame, 12, 44, 224);
-  draw_central_text(msgs[lang_id][MSG_PATCH_TYPE0 + info->patch_type], frame, 162, 44);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVET], frame, 12, 62, 224);
-  draw_central_text(msgs[lang_id][MSG_LOADER_ST0 + (info->use_dsaving ? 0 : 1)], frame, 170, 62);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_MENU], frame, 12, 80, 224);
-  draw_central_text(msgs[lang_id][info->ingame_menu_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, 80);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_RTCE], frame, 12, 98, 224);
-  draw_central_text(msgs[lang_id][info->rtc_patch_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, 98);
+  draw_central_text(msgs[lang_id][MSG_GBALOAD_MPATCH], frame, SCREEN_WIDTH/2, GP_T + 3);
+  draw_text_ovf(msgs[lang_id][MSG_DEFS_PATCH], frame, GP_LX, GP_ROW(0), GP_LW);
+  draw_central_text(msgs[lang_id][MSG_PATCH_TYPE0 + info->patch_type], frame, GP_VX - 8, GP_ROW(0));
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVET], frame, GP_LX, GP_ROW(1), GP_LW);
+  draw_central_text(msgs[lang_id][MSG_LOADER_ST0 + (info->use_dsaving ? 0 : 1)], frame, GP_VX, GP_ROW(1));
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_MENU], frame, GP_LX, GP_ROW(2), GP_LW);
+  draw_central_text(msgs[lang_id][info->ingame_menu_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, GP_VX, GP_ROW(2));
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_RTCE], frame, GP_LX, GP_ROW(3), GP_LW);
+  draw_central_text(msgs[lang_id][info->rtc_patch_enabled ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, GP_VX, GP_ROW(3));
 
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_PTCH], frame, 12, 116, 224);
-  draw_box_outline(frame, 170 - 20, 170 + 20, 115, 133, FG_COLOR);
-  draw_central_text("▸", frame, 170, 116);
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_PTCH], frame, GP_LX, GP_ROW(4), GP_LW);
+  draw_box_outline(frame, GP_VX - 20, GP_VX + 20, GP_ROW(4) - 1, GP_ROW(4) + 17, FG_COLOR);
+  draw_central_text("▸", frame, GP_VX, GP_ROW(4));
 
   return (selector == GBALoadPatch) ? msgs[lang_id][MSG_PATCH_TYPE_I0 + info->patch_type] :
          (selector == GBASavePatch) ? msgs[lang_id][MSG_LOADER_ST_I0 + (info->use_dsaving ? 0 : 1)] :
@@ -2063,27 +2370,27 @@ static const char *render_gbarom_patching(volatile uint8_t *frame, const t_load_
 
 static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_gba_lcfg *data, bool rtc_patching, int selector) {
   char tmp[64];
-  draw_central_text(msgs[lang_id][MSG_GBALOAD_OPTS], frame, SCREEN_WIDTH/2, 23);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_LOADP], frame, 12, 44, 224);
-  draw_central_text(msgs[lang_id][MSG_LOADER_LOADP0 + data->sram_load_type], frame, 170, 44);
-  draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVEP], frame, 12, 62, 224);
-  draw_central_text(msgs[lang_id][MSG_LOADER_SAVEP0 + data->sram_save_type], frame, 170, 62);
-  draw_text_ovf(msgs[lang_id][MSG_DEF_RTCVAL], frame, 12, 80, 224);
+  draw_central_text(msgs[lang_id][MSG_GBALOAD_OPTS], frame, SCREEN_WIDTH/2, GP_T + 3);
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_LOADP], frame, GP_LX, GP_ROW(0), GP_LW);
+  draw_central_text(msgs[lang_id][MSG_LOADER_LOADP0 + data->sram_load_type], frame, GP_VX, GP_ROW(0));
+  draw_text_ovf(msgs[lang_id][MSG_LOADER_SAVEP], frame, GP_LX, GP_ROW(1), GP_LW);
+  draw_central_text(msgs[lang_id][MSG_LOADER_SAVEP0 + data->sram_save_type], frame, GP_VX, GP_ROW(1));
+  draw_text_ovf(msgs[lang_id][MSG_DEF_RTCVAL], frame, GP_LX, GP_ROW(2), GP_LW);
   if (rtc_patching) {
     t_dec_date d;
     timestamp2date(data->rtcval, &d);
     npf_snprintf(tmp, sizeof(tmp), "20%02d/%02d/%02d %02d:%02d",
       d.year, d.month, d.day, d.hour, d.min);
-    draw_central_text(tmp, frame, 170, 80);
+    draw_central_text(tmp, frame, GP_VX, GP_ROW(2));
   }
   else
-    draw_central_text("-", frame, 170, 80);
-  draw_text_ovf(msgs[lang_id][MSG_SETT_LDCHT], frame, 12, 98, 224);
-  draw_central_text(msgs[lang_id][data->use_cheats ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, 170, 98);
+    draw_central_text("-", frame, GP_VX, GP_ROW(2));
+  draw_text_ovf(msgs[lang_id][MSG_SETT_LDCHT], frame, GP_LX, GP_ROW(3), GP_LW);
+  draw_central_text(msgs[lang_id][data->use_cheats ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED], frame, GP_VX, GP_ROW(3));
 
-  draw_box_outline(frame, 170 - 20, 170 + 20, 115, 133, FG_COLOR);
-  draw_text_ovf(msgs[lang_id][MSG_SETT_REMEMB], frame, 12, 116, 224);
-  render_icon(170-8, 116, ICON_DISK);
+  draw_box_outline(frame, GP_VX - 20, GP_VX + 20, GP_ROW(4) - 1, GP_ROW(4) + 17, FG_COLOR);
+  draw_text_ovf(msgs[lang_id][MSG_SETT_REMEMB], frame, GP_LX, GP_ROW(4), GP_LW);
+  render_icon(GP_VX - 8, GP_ROW(4), ICON_DISK);
 
   return (selector == GBALdSetLoadP) ? msgs[lang_id][MSG_LOADER_LOADP_I0 + data->sram_load_type] :
          (selector == GBALdSetSaveP) ? msgs[lang_id][MSG_LOADER_SAVEP_I0 + data->sram_save_type] :
@@ -2093,9 +2400,9 @@ static const char *render_gbarom_loading(volatile uint8_t *frame, const t_load_g
 }
 
 void render_gba_load_popup(volatile uint8_t *frame) {
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
-  draw_text_ovf("⯇", frame, 10, 23, 64);
-  draw_rightj_text("⯈", frame, SCREEN_WIDTH - 10, 23);
+  box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
+  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
+  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
   const t_load_gba_info *info = &spop.p.load.i;
   const t_patch *p = get_game_patch(info);
@@ -2106,7 +2413,7 @@ void render_gba_load_popup(volatile uint8_t *frame) {
   case GbaLoadPopInfo:
     render_gbarom_info(frame, info->romfn, is_superfw(&info->romh), info->gcode,
                        info->romh.version, p ? p->save_mode : -1);
-    draw_central_text(msgs[lang_id][MSG_LOAD_GBA], frame, 120, 134);
+    draw_central_text(msgs[lang_id][MSG_LOAD_GBA], frame, SCREEN_WIDTH / 2, GP_T + 84);
     break;
   case GbaLoadPopLoadS:
     ht = render_gbarom_loading(frame, &spop.p.load.l, info->rtc_patch_enabled, spop.selector);
@@ -2119,70 +2426,87 @@ void render_gba_load_popup(volatile uint8_t *frame) {
   // Show some help if necessary
   if (ht) {
     unsigned twidth = font_width(ht);
-    if (twidth > SCREEN_WIDTH - 20)
-      draw_text_ovf_rotate(ht, frame, 10, 137, SCREEN_WIDTH - 20, &spop.anim);
+    if (twidth > GP_TW)
+      draw_text_ovf_rotate(ht, frame, GP_LX, GP_HELP, GP_TW, &spop.anim);
     else
-      draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
+      draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, GP_HELP, GP_TW);
   }
 
 }
 
-void render_filemgr(volatile uint8_t *frame) {
-  // Draw the file name and the options available
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
+// File management window (SELECT in the file browser): a small window on top of the list with
+// the file name and the options.
+#define FM_W        164
+#define FM_L        ((SCREEN_WIDTH - FM_W) / 2)
+#define FM_T        44
+#define FM_B(n)     (FM_T + 26 + (n) * CW_ROWH)
 
+// Options of the window: "convert to UTF-8" (the last one) is only there for .txt files.
+static unsigned filemgr_rows(void) {
+  const t_centry *e = sdr_state->filefilter[smenu.browser.selector];
+  const char *ext = find_extension(e->fname);
+  return (!(e->attr & AM_DIR) && ext && !strcasecmp(ext, "txt")) ? FiMgrCNT : FiMgrCNT - 1;
+}
+
+void render_filemgr(volatile uint8_t *frame) {
   t_centry *e = sdr_state->filefilter[smenu.browser.selector];
   const char *bn = file_basename(e->fname);
+  const unsigned rows = filemgr_rows();
 
-  unsigned twidth = font_width(bn);
-  if (twidth > SCREEN_WIDTH - 20)
-    draw_text_ovf_rotate(bn, frame, 10, 32, SCREEN_WIDTH - 20, &spop.anim);
+  box_clipped(frame, FM_L, FM_L + FM_W, FM_T, FM_B(rows), FG_COLOR, BG_COLOR);
+  // File name on top (scrolls if it is long), a line below it
+  if (font_width(bn) > FM_W - 16)
+    draw_text_ovf_rotate(bn, frame, FM_L + 8, FM_T + 3, FM_W - 16, &spop.anim);
   else
-    draw_central_text_ovf(bn, frame, SCREEN_WIDTH/2, 32, SCREEN_WIDTH - 20);
+    draw_central_text(bn, frame, SCREEN_WIDTH / 2, FM_T + 3);
+  fill_rect(frame, FM_L + 6, FM_T + 19, FM_W - 12, 2, FG_COLOR);
 
-  for (unsigned i = 0; i < FiMgrCNT; i++)
-    draw_button_box(frame, 20, 220, 60 + i*30, 80 + i*30, i == spop.selector);
-
-  draw_central_text(msgs[lang_id][MSG_FMGR_DEL], frame, 120, 62 + 30*FiMgrDelete);
-  draw_central_text(msgs[lang_id][(e->attr & AM_HID) ? MSG_FMGR_UNHIDE : MSG_FMGR_HIDE], frame, 120, 62 + 30*FiMgrHide);
-
-  #ifdef SUPPORT_NORGAMES
-  draw_central_text(msgs[lang_id][MSG_NOR_WRITE], frame, 120, 62 + 30*FiMgrWriteNOR);
-  #endif
+  const uint16_t opts[FiMgrCNT] = {
+    [FiMgrDelete] = MSG_FMGR_DEL,
+    [FiMgrHide] = (e->attr & AM_HID) ? MSG_FMGR_UNHIDE : MSG_FMGR_HIDE,
+    #ifdef SUPPORT_NORGAMES
+    [FiMgrWriteNOR] = MSG_NOR_WRITE,
+    #endif
+    [FiMgrToUTF8] = MSG_FMGR_TOUTF8,
+  };
+  for (unsigned i = 0; i < rows; i++) {
+    const int y = FM_T + 24 + i * CW_ROWH;
+    if (i == spop.selector)
+      round_fill(frame, FM_L + 4, y, FM_W - 8, CW_ROWH - 2, HI_COLOR, false);
+    draw_central_text_ovf(msgs[lang_id][opts[i]], frame, SCREEN_WIDTH / 2, y - 2, FM_W - 16);
+  }
 }
 
 
 #ifdef SUPPORT_NORGAMES
 void render_gba_norwrite(volatile uint8_t *frame) {
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
-
-  draw_text_ovf("⯇", frame, 10, 23, 64);
-  draw_rightj_text("⯈", frame, SCREEN_WIDTH - 10, 23);
+  box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
+  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
+  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
   if (spop.submenu == GbaLoadPopInfo) {
     const t_load_gba_info *info = &spop.p.norwr.i;
     const t_patch *p = get_game_patch(info);
     render_gbarom_info(frame, info->romfn, is_superfw(&info->romh),
                        info->gcode, info->romh.version, p ? p->save_mode : -1);
-    draw_central_text(msgs[lang_id][MSG_NOR_WRITE], frame, 120, 134);
+    draw_central_text(msgs[lang_id][MSG_NOR_WRITE], frame, SCREEN_WIDTH / 2, GP_T + 84);
   } else {
     popup_selbar(frame, spop.selector);
     const char *ht = render_gbarom_patching(frame, &spop.p.norwr.i, spop.selector);
     if (ht) {
       unsigned twidth = font_width(ht);
-      if (twidth > SCREEN_WIDTH - 20)
-        draw_text_ovf_rotate(ht, frame, 10, 137, SCREEN_WIDTH - 20, &spop.anim);
+      if (twidth > GP_TW)
+        draw_text_ovf_rotate(ht, frame, GP_LX, GP_HELP, GP_TW, &spop.anim);
       else
-        draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
+        draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, GP_HELP, GP_TW);
     }
   }
 }
 
 void render_gba_norload(volatile uint8_t *frame) {
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
-
-  draw_text_ovf("⯇", frame, 10, 23, 64);
-  draw_rightj_text("⯈", frame, SCREEN_WIDTH - 10, 23);
+  box_clipped(frame, GP_L, GP_R, GP_T, GP_B, FG_COLOR, BG_COLOR);
+  draw_text_ovf("⯇", frame, GP_L + 6, GP_T + 3, 64);
+  draw_rightj_text("⯈", frame, GP_R - 6, GP_T + 3);
 
   const t_flash_game_entry *e = spop.p.norld.e;
   if (spop.submenu == GbaLoadPopInfo) {
@@ -2191,45 +2515,48 @@ void render_gba_norload(volatile uint8_t *frame) {
       e->gamecode & 0xFF, (e->gamecode >> 8) & 0xFF, (e->gamecode >> 16) & 0xFF, e->gamecode >> 24, 0
     };
     render_gbarom_info(frame, e->game_name, false, gcode, e->gamever, save_type);
-    draw_central_text(msgs[lang_id][MSG_NOR_LAUNCH], frame, 120, 134);
+    draw_central_text(msgs[lang_id][MSG_NOR_LAUNCH], frame, SCREEN_WIDTH / 2, GP_T + 84);
   } else {
     bool rtc_patching = e->gattrs & GATTR_RTC;
     popup_selbar(frame, spop.selector);
     const char *ht = render_gbarom_loading(frame, &spop.p.norld.l, rtc_patching, spop.selector);
     if (ht) {
       unsigned twidth = font_width(ht);
-      if (twidth > SCREEN_WIDTH - 20)
-        draw_text_ovf_rotate(ht, frame, 10, 137, SCREEN_WIDTH - 20, &spop.anim);
+      if (twidth > GP_TW)
+        draw_text_ovf_rotate(ht, frame, GP_LX, GP_HELP, GP_TW, &spop.anim);
       else
-        draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, 137, SCREEN_WIDTH - 20);
+        draw_central_text_ovf(ht, frame, SCREEN_WIDTH/2, GP_HELP, GP_TW);
     }
   }
 }
 #endif
 
+// Question window: a small window on top of the page with the question and the two buttons
+// (up/down switch them), as tall as the question needs.
+#define QP_W        200
+#define QP_L        ((SCREEN_WIDTH - QP_W) / 2)
+static int qp_top, qp_bot;
+
 void render_popupq(volatile uint8_t *frame, unsigned fcnt) {
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
+  const unsigned maxw = QP_W - 16;
+  const unsigned lines = MIN(6U, wrapped_lines(spop.qpop.message, maxw));
+  const int h = 8 + lines * 16 + 4 + 20 + 4 + 20 + 8;
+  qp_top = MAX(18, 88 - h / 2);
+  qp_bot = qp_top + h;
+  box_clipped(frame, QP_L, QP_L + QP_W, qp_top, qp_bot, FG_COLOR, BG_COLOR);
+  draw_central_text_wrapped(spop.qpop.message, frame, SCREEN_WIDTH / 2, qp_top + 6, maxw);
 
-  // Draw question and two buttons
-  draw_central_text_wrapped(spop.qpop.message, frame, SCREEN_WIDTH/2, 32, SCREEN_WIDTH - 20);
-
-  if (spop.qpop.option == 0) {
-    draw_box_full(frame, 20, 220, 90, 90 + 20, FG_COLOR, HI_COLOR);
-    draw_box_outline(frame, 20, 220, 120, 120 + 20, FG_COLOR);
-  } else {
-    draw_box_full(frame, 20, 220, 120, 120 + 20, FG_COLOR, HI_COLOR);
-    draw_box_outline(frame, 20, 220, 90, 90 + 20, FG_COLOR);
-  }
-
-  draw_central_text(spop.qpop.default_button, frame, 120, 92);
-  draw_central_text(spop.qpop.confirm_button, frame, 120, 122);
-  draw_central_text(msgs[lang_id][MSG_HINT_Q], frame, 120, 142);
+  const int b0 = qp_top + 8 + lines * 16 + 4, b1 = b0 + 24;
+  draw_button_box(frame, QP_L + 12, QP_L + QP_W - 12, b0, b0 + 20, spop.qpop.option == 0);
+  draw_button_box(frame, QP_L + 12, QP_L + QP_W - 12, b1, b1 + 20, spop.qpop.option != 0);
+  draw_central_text(spop.qpop.default_button, frame, SCREEN_WIDTH / 2, b0 + 2);
+  draw_central_text(spop.qpop.confirm_button, frame, SCREEN_WIDTH / 2, b1 + 2);
 }
 
 void render_rtcpop(volatile uint8_t *frame) {
-  draw_box_outline(frame, 2, 240-2, 18, 158, FG_COLOR);
+  box_clipped(frame, RT_L, RT_R, RT_T, RT_B, FG_COLOR, BG_COLOR);
 
-  draw_central_text(msgs[lang_id][MSG_DEF_RTCVAL], frame, SCREEN_WIDTH/2, 32);
+  draw_central_text_ovf(msgs[lang_id][MSG_DEF_RTCVAL], frame, SCREEN_WIDTH/2, RT_T + 4, RT_R - RT_L - 12);
 
   const t_dec_date *v = &spop.rtcpop.val;
   char thour[3] = {'0' + v->hour /10, '0' + v->hour  % 10, 0};
@@ -2238,20 +2565,20 @@ void render_rtcpop(volatile uint8_t *frame) {
   char tmont[3] = {'0' + v->month/10, '0' + v->month % 10, 0};
   char tyear[5] = {'2', '0', '0' + v->year/10, '0' + v->year % 10, 0};
 
-  draw_central_text(tyear, frame,  60, 70);
-  draw_central_text("-",   frame,  80, 70);
-  draw_central_text(tmont, frame,  94, 70);
-  draw_central_text("-",   frame, 106, 70);
-  draw_central_text(tdays, frame, 120, 70);
-  draw_central_text(thour, frame, 154, 70);
-  draw_central_text(":",   frame, 166, 70);
-  draw_central_text(tmins, frame, 180, 70);
+  draw_central_text(tyear, frame,  60, RT_T + 40);
+  draw_central_text("-",   frame,  80, RT_T + 40);
+  draw_central_text(tmont, frame,  94, RT_T + 40);
+  draw_central_text("-",   frame, 106, RT_T + 40);
+  draw_central_text(tdays, frame, 120, RT_T + 40);
+  draw_central_text(thour, frame, 154, RT_T + 40);
+  draw_central_text(":",   frame, 166, RT_T + 40);
+  draw_central_text(tmins, frame, 180, RT_T + 40);
 
   const uint8_t cox[] = {
     60, 94, 120, 154, 180
   };
-  draw_central_text("⯅", frame, cox[spop.rtcpop.selector], 54);
-  draw_central_text("⯆", frame, cox[spop.rtcpop.selector], 84);
+  draw_central_text("⯅", frame, cox[spop.rtcpop.selector], RT_T + 24);
+  draw_central_text("⯆", frame, cox[spop.rtcpop.selector], RT_T + 56);
 }
 
 // Settings of each group, in order (the save button is always the last row of every group).
@@ -2486,30 +2813,6 @@ static const char *settings_help(char *tmp, unsigned tmpsz) {
   return msgs[lang_id][help_msg];
 }
 
-// Draws text left aligned, wrapping it at spaces (or anywhere if there are none, like in chinese).
-static void draw_text_wrapped_left(const char *t, volatile uint8_t *frame, unsigned x, unsigned y,
-                                   unsigned maxw, unsigned lineh, unsigned maxlines) {
-  while (*t == ' ')
-    t++;
-  for (unsigned l = 0; *t && l < maxlines; l++) {
-    char tmp[128];
-    unsigned outw;
-    unsigned n = font_width_cap_space(t, maxw, &outw);
-    if (!n)
-      n = font_width_cap(t, maxw);
-    if (!n || n >= sizeof(tmp))
-      break;
-    memcpy(tmp, t, n);
-    tmp[n] = 0;
-    clip_text((int)y);
-    draw_text_idx8_bus16(tmp, (uint8_t*)&frame[y * SCREEN_WIDTH + x], SCREEN_WIDTH, FT_COLOR);
-    t += n;
-    while (*t == ' ')
-      t++;
-    y += lineh;
-  }
-}
-
 // Tabs of the START window: the four settings groups, then tools and info.
 enum {
   SysTabTools = SetGrpCNT,
@@ -2535,7 +2838,7 @@ static uint8_t sys_last_tab = 0xFF;
 static void sys_row_text(volatile uint8_t *frame, int y, const char *label, const char *value, unsigned reserve) {
   const unsigned tx = SYS_LEFT + 6;
   const unsigned xr = SYS_LEFT + 2 + CW_ROWW - 4;
-  const unsigned vw = value ? MIN(font_width(value), 104U) : 0;
+  const unsigned vw = value ? MIN(font_width(value), 84U) : 0;
   const unsigned lw = xr - tx - (vw ? vw + 4 : 0) - reserve;
   draw_text_ovf(label, frame, tx, y + sys_dy - 2, lw);
   if (value)
@@ -2727,11 +3030,14 @@ static void render_sys_info(volatile uint8_t *frame) {
   draw_text_ovf(l2, frame, x, ty + 28, maxw);
 
   // Firmware flashing: a button that temporarily allows it (until the next boot), and the risks
+  // (scrolling in the help bar at the bottom, the window is small)
   const int by = SW_ROW0Y + 46 + sys_dy;
   box_clipped(frame, SYS_LEFT + 8, CW_RIGHT - 8, by, by + 20, FG_COLOR, enable_flashing ? (int)BG_COLOR : (int)HI_COLOR);
   draw_central_text_ovf(msgs[lang_id][enable_flashing ? MSG_FLASH_REVOKE : MSG_FLASH_ALLOW],
                         frame, SYS_CX, by + 2, CW_RIGHT - SYS_LEFT - 24);
-  draw_text_wrapped_left(msgs[lang_id][MSG_FLASH_RISK], frame, x, by + 22, maxw, 14, 3);
+  round_fill(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR, false);
+  draw_text_ovf_rotate(msgs[lang_id][MSG_FLASH_RISK], frame, SYS_LEFT + 6, SW_HELPY + sys_dy,
+                       CW_RIGHT - SYS_LEFT - 12, &smenu.anim_state);
 }
 
 static void render_sys_tools(volatile uint8_t *frame) {
@@ -2895,12 +3201,14 @@ static void render_toast(volatile uint8_t *frame) {
   draw_central_text_ovf(toast_msg, frame, SCREEN_WIDTH / 2, y, 192);
 }
 
+static bool popup_is_window(void);
+
 // Updates the hardware effects once per frame: dim behind windows, selection bar flash, fade in.
 static void update_effects(void) {
   // Dim the page behind the START window and the alert pop-ups (brightness effect, only applies
   // outside of the windows, see REG_WINOUT).
-  const bool window = win_slide.cur < (SYS_WIN_H - 30) * 16 && !spop.qpop.message && !spop.rtcpop.callback &&
-                      !(spop.pop_num && spop.pop_num != POPUP_SYSTEM);
+  const bool window = (spop.rtcpop.callback || spop.qpop.message || popup_is_window() ||
+                       (win_slide.cur < (SYS_WIN_H - 30) * 16 && !(spop.pop_num && spop.pop_num != POPUP_SYSTEM)));
   const unsigned target = (ui_fx && (spop.alert_msg || window)) ? 3 : 0;
   if (!ui_anim)
     dim_level = target;
@@ -3149,6 +3457,14 @@ static bool art_tab_selection(unsigned *key) {
 // entry once the cursor rests (a few frames after the last move). Returns true when the screen
 // has to be redrawn.
 bool menu_background(void) {
+  // Text reader auto page turn
+  if (spop.pop_num == POPUP_TEXT && txt_auto && !tmenu.open && !spop.alert_msg &&
+      frame_count - txt_autot >= txt_auto_s[txt_auto] * 60U) {
+    txt_autot = frame_count;
+    if (txt.next < txt.len)
+      txt.top = txt.next;
+    return true;
+  }
   if (!menu_ready || !ui_art)
     return false;
   if (spop.pop_num || spop.qpop.message || spop.rtcpop.callback || spop.alert_msg)
@@ -3267,6 +3583,431 @@ void reload_theme(unsigned thnum) {
   MEM_PALETTE[SEL_COLOR] = themes[thnum].hi_color;     // List selection bar
 }
 
+// Text reader: file name, encoding and position on top, the text, key hints at the bottom.
+// START opens a menu (rotation, line spacing, night mode, auto page turn, go to, chapters,
+// bookmarks). The page can be turned a quarter at a time (to read holding the console sideways):
+// everything is drawn in "page" coordinates, text goes through a line buffer (16 rows of the page
+// width) that is copied to the screen turned as needed, rectangles stay rectangles.
+
+static inline unsigned txt_pw(void) { return (txt_rot & 1) ? SCREEN_HEIGHT : SCREEN_WIDTH; }
+static inline unsigned txt_ph(void) { return (txt_rot & 1) ? SCREEN_WIDTH : SCREEN_HEIGHT; }
+static inline unsigned txt_tw(void) { return txt_pw() - 2 * TXT_X; }        // Text width
+static inline unsigned txt_rh(void) { return lay.rowh + txt_space_px[txt_space]; }
+static inline unsigned txt_rows(void) { return (txt_ph() - lay.y0 - lay.footer_h) / txt_rh(); }
+
+static void txt_colors(void) {
+  if (txt_night) {
+    MEM_PALETTE[248] = 0x0842;     // Page (dark grey)
+    MEM_PALETTE[249] = 0x14A5;     // Bars
+    MEM_PALETTE[250] = 0x4E73;     // Text (light grey)
+    MEM_PALETTE[251] = 0x2529;     // Highlight
+    c_bg = 248; c_bar = 249; c_txt = 250; c_hi = 251;
+  } else {
+    c_bg = BG_COLOR; c_bar = FG_COLOR; c_txt = FT_COLOR; c_hi = HI_COLOR;
+  }
+}
+
+// A rectangle of the page.
+static void txt_rect(volatile uint8_t *frame, int lx, int ly, int w, int h, uint8_t color) {
+  int x, y, fw, fh;
+  switch (txt_rot) {
+  case 0:  x = lx; y = ly; fw = w; fh = h; break;
+  case 1:  x = SCREEN_WIDTH - (ly + h); y = lx; fw = h; fh = w; break;
+  case 2:  x = SCREEN_WIDTH - (lx + w); y = SCREEN_HEIGHT - (ly + h); fw = w; fh = h; break;
+  default: x = ly; y = SCREEN_HEIGHT - (lx + w); fw = h; fh = w; break;
+  }
+  for (int r = 0; r < fh; r++)
+    span8(frame, y + r, x, x + fw, color);
+}
+
+// A rectangle with rounded corners (one page row at a time).
+static void txt_round(volatile uint8_t *frame, int lx, int ly, int w, int h, uint8_t color) {
+  for (int i = 0; i < h; i++) {
+    const int d = i < h - 1 - i ? i : h - 1 - i;
+    const int ins = d < 4 ? round_inset[d] : 0;
+    txt_rect(frame, lx + ins, ly + i, w - 2 * ins, 1, color);
+  }
+}
+
+// Writes n pixels to a row of the screen (VRAM has no byte writes: odd ends are read-modify-write).
+static void put_span(volatile uint8_t *frame, int fy, int fx, const uint8_t *px, int n) {
+  if (fy < 0 || fy >= SCREEN_HEIGHT || fx < 0 || fx + n > SCREEN_WIDTH || n <= 0)
+    return;
+  volatile uint16_t *row = (volatile uint16_t*)&frame[fy * SCREEN_WIDTH];
+  int i = 0;
+  if (fx & 1) {
+    row[fx >> 1] = (row[fx >> 1] & 0x00FF) | (px[0] << 8);
+    fx++;
+    i++;
+  }
+  for (; i + 1 < n; i += 2, fx += 2)
+    row[fx >> 1] = px[i] | (px[i + 1] << 8);
+  if (i < n)
+    row[fx >> 1] = (row[fx >> 1] & 0xFF00) | px[i];
+}
+
+static void txl_begin(uint8_t bg) {
+  dma_memset16(txt_lbuf, dup8(bg), 16 * txt_pw() / 2);
+}
+
+static void txl_put(const char *s, unsigned x, unsigned maxw, uint8_t color) {
+  char tmp[160];
+  unsigned n = font_width_cap(s, maxw);
+  if (n >= sizeof(tmp))
+    n = sizeof(tmp) - 1;
+  memcpy(tmp, s, n);
+  tmp[n] = 0;
+  font_row_mask = 0xFFFF;
+  draw_text_idx8_bus16(tmp, &txt_lbuf[x], txt_pw(), color);
+}
+
+// Copies columns [x0, x1) of the line buffer to the page, the top of the text cell at ly. Only
+// the rows of a text row are copied (cells overlap their neighbours a bit).
+static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
+  const int pw = txt_pw(), rh = lay.rowh, b0 = (16 - rh) / 2, n = x1 - x0;
+  uint8_t px[SCREEN_WIDTH];
+  if (txt_rot == 0 || txt_rot == 2) {
+    for (int r = b0; r < b0 + rh; r++) {
+      const uint8_t *src = &txt_lbuf[r * pw];
+      if (txt_rot == 0)
+        put_span(frame, ly + r, x0, &src[x0], n);
+      else {
+        for (int k = 0; k < n; k++)
+          px[k] = src[x1 - 1 - k];
+        put_span(frame, SCREEN_HEIGHT - 1 - (ly + r), pw - x1, px, n);
+      }
+    }
+  } else {
+    // Each column of the buffer is a (short) row on the screen
+    for (int c = x0; c < x1; c++) {
+      for (int k = 0; k < rh; k++)
+        px[k] = (txt_rot == 1) ? txt_lbuf[(b0 + rh - 1 - k) * pw + c] : txt_lbuf[(b0 + k) * pw + c];
+      if (txt_rot == 1)
+        put_span(frame, c, SCREEN_WIDTH - (ly + b0 + rh), px, rh);
+      else
+        put_span(frame, SCREEN_HEIGHT - 1 - c, ly + b0, px, rh);
+    }
+  }
+}
+
+// A text row of the page: label on the left, value (optional) on the right, columns [x0, x1).
+static void txt_row(volatile uint8_t *frame, int ly, int x0, int x1, uint8_t bg,
+                    const char *label, const char *value) {
+  const unsigned vw = value ? font_width(value) : 0;
+  txl_begin(bg);
+  txl_put(label, x0 + 4, x1 - x0 - 8 - (vw ? vw + 6 : 0), c_txt);
+  if (value)
+    txl_put(value, x1 - 4 - vw, vw, c_txt);
+  txl_end(frame, ly, x0, x1);
+}
+
+static unsigned txt_pct(unsigned off) {
+  return txt_percent(off - txt.start, txt.len > txt.start ? txt.len - txt.start : 1);
+}
+
+// Looks for chapter headings: "第...章/回/节/卷/集/部/篇/话/幕/关" (Chinese or Arabic numbers in between,
+// spaces allowed), "Chapter ...", or a Chinese number alone or followed by a space and a short
+// title ("一　青衫磊落险峰行"). Headings with no text between them are a table of contents: only the
+// last one is kept. Reads the whole text once, the result is kept per file.
+static bool hd_space(const uint8_t *s, unsigned n, unsigned *i) {
+  if (*i < n && (s[*i] == ' ' || s[*i] == '\t')) {
+    (*i)++;
+    return true;
+  }
+  if (*i + 3 <= n && s[*i] == 0xE3 && s[*i + 1] == 0x80 && s[*i + 2] == 0x80) {    // Ideographic space
+    *i += 3;
+    return true;
+  }
+  return false;
+}
+
+// Next character (ASCII or three byte UTF-8), 0 at the end.
+static unsigned hd_cp(const uint8_t *s, unsigned n, unsigned *i) {
+  if (*i >= n)
+    return 0;
+  if (s[*i] < 0x80)
+    return s[(*i)++];
+  if ((s[*i] & 0xF0) == 0xE0 && *i + 3 <= n) {
+    const unsigned cp = ((s[*i] & 0x0F) << 12) | ((s[*i + 1] & 0x3F) << 6) | (s[*i + 2] & 0x3F);
+    *i += 3;
+    return cp;
+  }
+  (*i)++;
+  return 0xFFFF;
+}
+
+static bool hd_num(unsigned cp) {
+  static const uint16_t nums[] = { 0x4E00, 0x4E8C, 0x4E09, 0x56DB, 0x4E94, 0x516D, 0x4E03, 0x516B,
+    0x4E5D, 0x5341, 0x767E, 0x5343, 0x96F6, 0x3007, 0x4E24 };   // 一二三四五六七八九十百千零〇两
+  if ((cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19))
+    return true;
+  for (unsigned k = 0; k < sizeof(nums) / sizeof(nums[0]); k++)
+    if (cp == nums[k])
+      return true;
+  return false;
+}
+
+// s: the start of the line (n bytes of it), total: length of the whole line.
+static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
+  static const uint16_t ends[] = { 0x7AE0, 0x56DE, 0x8282, 0x5377, 0x96C6, 0x90E8, 0x7BC7,   // 章回节卷集部篇
+                                   0x8BDD, 0x5E55, 0x5173 };                                // 话幕关
+  unsigned i = 0;
+  while (hd_space(s, n, &i));
+  const unsigned i0 = i;
+  if (i + 8 <= n && (!memcmp(&s[i], "Chapter ", 8) || !memcmp(&s[i], "CHAPTER ", 8)))
+    return true;
+  const bool di = i + 3 <= n && s[i] == 0xE7 && s[i + 1] == 0xAC && s[i + 2] == 0xAC;     // 第
+  if (di)
+    i += 3;
+  unsigned digits = 0;
+  for (;;) {
+    if (di && hd_space(s, n, &i))
+      continue;
+    unsigned j = i;
+    if (digits >= 10 || !hd_num(hd_cp(s, n, &j)))
+      break;
+    i = j;
+    digits++;
+  }
+  if (!digits)
+    return false;
+  if (di) {
+    const unsigned cp = hd_cp(s, n, &i);
+    bool isend = false;
+    for (unsigned k = 0; k < sizeof(ends) / sizeof(ends[0]); k++)
+      isend |= cp == ends[k];
+    if (!isend)
+      return false;
+  }
+  else if (digits > 4 || (s[i0] >= '0' && s[i0] <= '9') ||
+           (i0 + 3 <= n && s[i0] == 0xEF && s[i0 + 1] == 0xBC && s[i0 + 2] >= 0x90 && s[i0 + 2] <= 0x99))
+    return false;          // (a number alone: Chinese numerals only, short)
+  // After it: the end of the line, a space (and a short title), or a short line ("第一回中删去..." is text)
+  if (i >= n || s[i] == '\r')
+    return true;
+  if (hd_space(s, n, &i))
+    return di || total <= 60;
+  // A colon or 、 after the number, then a short title ("一：深宵怪客")
+  if (s[i] == ':' || (i + 3 <= n && ((s[i] == 0xEF && s[i + 1] == 0xBC && s[i + 2] == 0x9A) ||
+                                     (s[i] == 0xE3 && s[i + 1] == 0x80 && s[i + 2] == 0x81))))
+    return total <= 48;
+  return di && total <= 36;
+}
+
+static void txt_scan_chapters(void) {
+  show_loading();
+  txt_nchap = 0;
+  bool body = true;                    // Some text since the last heading
+  txt_mem(true);
+  unsigned p = txt.start;
+  while (p < txt.len && txt_nchap < TXT_CHAP_MAX) {
+    uint8_t ln[64];
+    unsigned n = 0, e = p;
+    while (n < sizeof(ln) && p + n < txt.len && TXT_BUF[p + n] != '\n')
+      ln[n] = TXT_BUF[p + n], n++;
+    e = p + n;
+    while (e < txt.len && TXT_BUF[e] != '\n')
+      e++;
+    if (txt_is_heading(ln, n, e - p)) {
+      if (!body && txt_nchap)
+        txt_nchap--;                   // (the previous one was a table of contents line)
+      TXT_CHAP[txt_nchap++] = p;
+      body = false;
+    } else {
+      for (unsigned k = 0; k < n && !body; k++)
+        body = ln[k] != ' ' && ln[k] != '\t' && ln[k] != '\r' && ln[k] != 0xE3 && ln[k] != 0x80;
+    }
+    p = e + 1;
+  }
+  txt_mem(false);
+}
+
+static void txt_marks_load(void) {
+  t_txtmarks recs[TXTMARKS_RECS];
+  memset(&txt_marks, 0, sizeof(txt_marks));
+  txt_marks.hash = txt_path_hash(txt.path);
+  FIL fd;
+  UINT rd = 0;
+  if (FR_OK != f_open(&fd, TXTMARKS_FILE, FA_READ))
+    return;
+  if (FR_OK != f_read(&fd, recs, sizeof(recs), &rd))
+    rd = 0;
+  f_close(&fd);
+  for (unsigned i = 0; i < rd / sizeof(t_txtmarks); i++)
+    if (recs[i].hash == txt_marks.hash && recs[i].cnt <= TXT_NMARKS)
+      txt_marks = recs[i];
+}
+
+// Saves the bookmarks of this file (first in the file, the other files after it).
+static void txt_marks_save(void) {
+  t_txtmarks recs[TXTMARKS_RECS + 1];
+  FIL fd;
+  UINT rd = 0;
+  if (FR_OK == f_open(&fd, TXTMARKS_FILE, FA_READ)) {
+    if (FR_OK != f_read(&fd, &recs[1], TXTMARKS_RECS * sizeof(t_txtmarks), &rd))
+      rd = 0;
+    f_close(&fd);
+  }
+  unsigned cnt = 0;
+  if (txt_marks.cnt)
+    recs[cnt++] = txt_marks;
+  for (unsigned i = 1; i <= rd / sizeof(t_txtmarks) && cnt < TXTMARKS_RECS; i++)
+    if (recs[i].hash != txt_marks.hash)
+      recs[cnt++] = recs[i];
+  if (FR_OK != f_open(&fd, TXTMARKS_FILE, FA_WRITE | FA_CREATE_ALWAYS))
+    return;
+  UINT wr;
+  f_write(&fd, recs, cnt * sizeof(t_txtmarks), &wr);
+  f_close(&fd);
+}
+
+// The menu window, in the middle of the page (taller for the lists).
+static void txt_menu_rect(int *mx, int *my, int *mw, int *mh, unsigned *rows) {
+  const int pw = txt_pw(), ph = txt_ph();
+  *mw = MIN(pw - 16, 192);
+  *rows = tmenu.view ? (unsigned)(ph - 40) / lay.rowh : TmCNT;
+  *mh = 8 + *rows * lay.rowh;
+  *mx = (pw - *mw) / 2;
+  *my = (ph - *mh) / 2;
+}
+
+static unsigned txt_list_len(void) {
+  return tmenu.view == 1 ? (unsigned)MAX(0, txt_nchap) : 1 + txt_marks.cnt;
+}
+
+static void render_txt_menu(volatile uint8_t *frame) {
+  int mx, my, mw, mh;
+  unsigned rows;
+  txt_menu_rect(&mx, &my, &mw, &mh, &rows);
+  txt_round(frame, mx, my, mw, mh, c_bar);
+  txt_round(frame, mx + 2, my + 2, mw - 4, mh - 4, c_bg);
+  char tmp[TXT_LINE_MAX];
+
+  for (unsigned i = 0; i < rows; i++) {
+    const int ry = my + 4 + i * lay.rowh;          // Top of the row
+    const unsigned idx = tmenu.view ? tmenu.lscr + i : i;
+    const bool sel = tmenu.view ? (int)idx == tmenu.lsel : idx == tmenu.sel;
+    if (tmenu.view && idx >= txt_list_len())
+      break;
+    if (sel)
+      txt_round(frame, mx + 4, ry, mw - 8, lay.rowh, c_hi);
+    const uint8_t bg = sel ? c_hi : c_bg;
+    const int ly = ry - (16 - lay.rowh) / 2;       // Text cell top
+    char val[32];
+    if (tmenu.view == 0) {
+      const char *v = NULL;
+      switch (idx) {
+      case TmRot:   npf_snprintf(val, sizeof(val), "< %u\xc2\xb0 >", txt_rot * 90U); v = val; break;
+      case TmSpace: npf_snprintf(val, sizeof(val), "< %s >", msgs[lang_id][MSG_TXM_SP0 + txt_space]); v = val; break;
+      case TmNight: v = msgs[lang_id][txt_night ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED]; break;
+      case TmAuto:
+        if (txt_auto)
+          npf_snprintf(val, sizeof(val), msgs[lang_id][MSG_TXM_SECS], txt_auto_s[txt_auto]);
+        else
+          npf_snprintf(val, sizeof(val), "< %s >", msgs[lang_id][MSG_TXM_OFF]);
+        v = val;
+        break;
+      case TmJump:  npf_snprintf(val, sizeof(val), "< %u%% >", tmenu.pct); v = val; break;
+      default:      v = "\xe2\x96\xb8"; break;     // ▸
+      }
+      static const uint16_t labels[TmCNT] = {
+        MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_NIGHT, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
+      };
+      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, msgs[lang_id][labels[idx]], v);
+    }
+    else if (tmenu.view == 1) {
+      txt_mem(true);
+      txt_line(&txt_src, TXT_CHAP[idx], mw - 24, tmp);
+      txt_mem(false);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, tmp, NULL);
+    }
+    else if (idx == 0)
+      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, msgs[lang_id][MSG_TXM_ADDMARK], NULL);
+    else {
+      const unsigned off = txt_marks.off[idx - 1];
+      npf_snprintf(val, sizeof(val), "%u%%", txt_pct(off));
+      txt_mem(true);
+      txt_line(&txt_src, off, mw - 24 - font_width(val) - 6, tmp);
+      txt_mem(false);
+      txt_row(frame, ly, mx + 4, mx + mw - 4, bg, tmp, val);
+    }
+  }
+}
+
+static void render_text_popup(volatile uint8_t *frame) {
+  static const char * const encs[] = { "UTF-8", "UTF-16", "UTF-16", "GBK" };
+  const unsigned pw = txt_pw(), ph = txt_ph(), fh = lay.footer_h, rh = txt_rh();
+  txt_colors();
+  dma_memset16(&frame[0], dup8(c_bg), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+
+  // Top bar
+  char info[24];
+  npf_snprintf(info, sizeof(info), "%s  %u%%", encs[txt.enc & 3], txt_pct(txt.top));
+  const unsigned iw = font_width(info);
+  txt_rect(frame, 0, 0, pw, 16, c_bar);
+  txl_begin(c_bar);
+  txl_put(file_basename(txt.path), TXT_X, pw - 3 * TXT_X - iw, c_txt);
+  txl_put(info, pw - TXT_X - iw, iw, c_txt);
+  txl_end(frame, 0, 0, pw);
+
+  // The text (taller rows keep the text in their middle)
+  char line[TXT_LINE_MAX];
+  unsigned p = txt.top;
+  const unsigned rows = txt_rows(), tw = txt_tw();
+  const int dy = rh > lay.rowh ? (int)(rh - lay.rowh) / 2 : 0;
+  for (unsigned i = 0; i < rows && p < txt.len; i++) {
+    txt_mem(true);
+    p = txt_line(&txt_src, p, tw, line);
+    txt_mem(false);
+    txl_begin(c_bg);
+    txl_put(line, TXT_X, tw, c_txt);
+    txl_end(frame, lay.y0 + i * rh + dy - lay.cell_dy, 0, pw);
+  }
+  txt.next = p;
+
+  // Key hints
+  txt_rect(frame, 0, ph - fh, pw, fh, c_bar);
+  txl_begin(c_bar);
+  txl_put(msgs[lang_id][tmenu.open && tmenu.view == 2 ? MSG_TXM_MHINT : MSG_TXT_HINT], TXT_X, tw, c_txt);
+  txl_end(frame, ph - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, pw);
+
+  if (tmenu.open)
+    render_txt_menu(frame);
+}
+
+// Pop-ups drawn as a window on top of the page (the page is dimmed around them).
+static bool popup_is_window(void) {
+  return spop.pop_num == POPUP_FILE_MGR || spop.pop_num == POPUP_GBA_LOAD ||
+         spop.pop_num == POPUP_FWFLASH || spop.pop_num == POPUP_SAVFILE
+  #ifdef SUPPORT_NORGAMES
+      || spop.pop_num == POPUP_GBA_NORWRITE || spop.pop_num == POPUP_GBA_NORLOAD
+  #endif
+      ;
+}
+
+static void popup_window_rect(int *l, int *t, int *r, int *b) {
+  if (spop.pop_num == POPUP_FILE_MGR) {
+    *l = FM_L; *t = FM_T; *r = FM_L + FM_W; *b = FM_B(filemgr_rows());
+  } else if (spop.pop_num == POPUP_FWFLASH) {
+    *l = FW_L; *t = FW_T; *r = FW_R; *b = FW_B;
+  } else if (spop.pop_num == POPUP_SAVFILE) {
+    *l = SV_L; *t = SV_T; *r = SV_R; *b = SV_B;
+  } else {
+    *l = GP_L; *t = GP_T; *r = GP_R; *b = GP_B;
+  }
+}
+
+// Removes the page sprites (icons) that the window covers (the window shows sprites: its own).
+static void drop_objs_in(int l, int t, int r, int b) {
+  unsigned n = 0;
+  for (unsigned i = 0; i < objnum; i++) {
+    const int x = fobjs[i].x & 0x1FF, y = fobjs[i].y & 0xFF;
+    if (x + 16 <= l || x >= r || y + 16 <= t || y >= b)
+      fobjs[n++] = fobjs[i];
+  }
+  objnum = n;
+}
+
 static const struct {
   const t_mrender_fn render;
   const int max_submenu;
@@ -3281,6 +4022,7 @@ static const struct {
   { render_gba_norwrite,   GbaNorWrCNT },
   { render_gba_norload,    GbaNorLoadCNT },
   #endif
+  { render_text_popup,     1 },
   { render_system,         1, SYS_LEFT, SW_TOP },
 };
 
@@ -3305,12 +4047,9 @@ void menu_render(unsigned fcnt) {
   // Render the main area
   dma_memset16(&frame[16*SCREEN_WIDTH], dup8(BG_COLOR), SCREEN_WIDTH*(SCREEN_HEIGHT-16) / 2);
 
-  const bool fullscreen = spop.pop_num && spop.pop_num != POPUP_SYSTEM;
-  if (spop.qpop.message)
-    render_popupq(frame, fcnt);
-  else if (spop.rtcpop.callback)
-    render_rtcpop(frame);
-  else if (fullscreen) {
+  const bool small_win = popup_is_window();    // (drawn on top of the page)
+  const bool fullscreen = spop.pop_num && spop.pop_num != POPUP_SYSTEM && !small_win;
+  if (fullscreen) {
     anim_snap(&win_slide, SYS_WIN_H * 16);
     popup_windows[spop.pop_num - 1].render(frame);
     spop.anim += fcnt * animspd_lut[anim_speed];
@@ -3327,11 +4066,35 @@ void menu_render(unsigned fcnt) {
 
     // The START window is drawn on top of the current page (it slides in and out)
     render_system(frame);
+    if (small_win) {
+      int l, t, r, b;
+      popup_window_rect(&l, &t, &r, &b);
+      drop_objs_in(l, t, r, b);
+      popup_windows[spop.pop_num - 1].render(frame);
+      spop.anim += fcnt * animspd_lut[anim_speed];
+    }
   }
+  if (spop.qpop.message && !spop.rtcpop.callback)
+    render_popupq(frame, fcnt);
+  if (spop.rtcpop.callback)
+    render_rtcpop(frame);
 
   // Window 1 hides the page sprites (selection bars, icons) behind the START window.
   const int wtop = SW_TOP + win_slide.cur / 16;
-  if (wtop < SCREEN_HEIGHT - 2 && !spop.qpop.message && !spop.rtcpop.callback && !fullscreen) {
+  REG_WININ = 0x0404;      // Only BG2 inside the windows (hides the page sprites)
+  if (spop.rtcpop.callback) {
+    REG_WIN1H = RT_R | (RT_L << 8);
+    REG_WIN1V = RT_B | (RT_T << 8);
+  } else if (spop.qpop.message) {
+    REG_WIN1H = (QP_L + QP_W) | (QP_L << 8);
+    REG_WIN1V = qp_bot | (qp_top << 8);
+  } else if (small_win && !spop.rtcpop.callback) {
+    int l, t, r, b;
+    popup_window_rect(&l, &t, &r, &b);
+    REG_WIN1H = r | (l << 8);
+    REG_WIN1V = b | (t << 8);
+    REG_WININ = 0x1404;    // The pop-up has sprites of its own (the covered page ones are dropped)
+  } else if (wtop < SCREEN_HEIGHT - 2 && !spop.qpop.message && !spop.rtcpop.callback && !fullscreen) {
     REG_WIN1H = CW_RIGHT | (SYS_LEFT << 8);
     REG_WIN1V = CW_BOTTOM | (wtop << 8);
   } else {
@@ -3341,10 +4104,13 @@ void menu_render(unsigned fcnt) {
 
   // Render popup window. Use windowing to ensure the pop up is not covered by OBJs.
   if (spop.alert_msg) {
-    draw_box_full(frame, 15, 227, SCREEN_HEIGHT / 2 - 20, SCREEN_HEIGHT / 2 + 20, FG_COLOR, HI_COLOR);
-    draw_central_text(spop.alert_msg, frame, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 8);
+    // (long messages wrap, the box is as tall as they need)
+    const unsigned lines = MIN(6U, wrapped_lines(spop.alert_msg, 196));
+    const int h = lines * 16 + 16, top = SCREEN_HEIGHT / 2 - h / 2;
+    draw_box_full(frame, 15, 227, top, top + h, FG_COLOR, HI_COLOR);
+    draw_central_text_wrapped(spop.alert_msg, frame, SCREEN_WIDTH / 2, top + 8, 196);
     REG_WIN0H = 226 | (14 << 8);
-    REG_WIN0V = (SCREEN_HEIGHT / 2 + 20) | ((SCREEN_HEIGHT / 2 - 20) << 8);
+    REG_WIN0V = (top + h) | (top << 8);
   } else {
     REG_WIN0H = 0;
     REG_WIN0V = 0;
@@ -3465,6 +4231,15 @@ int movedir_up() {
   return 0;
 }
 
+// After flashing: option 0 (the default button) boots the new firmware from the flash.
+static void fw_reboot_cb(bool back) {
+  if (back)
+    return;
+  ui_launch_hook();
+  set_supercard_mode(MAPPED_FIRMWARE, false, false);
+  launch_reset(false, false);
+}
+
 void start_flash_update(const char *fn, unsigned fwsize, bool validate_superfw) {
   // We read the file into SDRAM, apply the update from there.
   FIL fd;
@@ -3528,8 +4303,13 @@ void start_flash_update(const char *fn, unsigned fwsize, bool validate_superfw) 
           if (!flash_verify(ROM_FLASHFIRMW_ADDR, sdr_state->scratch, fwsize))
             spop.alert_msg = msgs[lang_id][MSG_FWUP_ERRVR];
           else {
-            // Done! Show a pop up, also go up with pop ups too.
-            spop.alert_msg = msgs[lang_id][MSG_FWUPD_DONE];
+            // Done! Offer to boot the new firmware right away (default) or go back to the menu.
+            spop.qpop.message = msgs[lang_id][MSG_FWUPD_DONE];
+            spop.qpop.default_button = msgs[lang_id][MSG_BTN_REBOOT];
+            spop.qpop.confirm_button = msgs[lang_id][MSG_BTN_BACK];
+            spop.qpop.option = 0;
+            spop.qpop.callback = fw_reboot_cb;
+            spop.qpop.clear_popup_ok = false;
           }
         }
       }
@@ -4023,11 +4803,61 @@ static void keypress_popup_norload(unsigned newkeys) {
 }
 #endif
 
+// Converts a text file to UTF-8 (GBK and UTF-16 ones), replacing it: the in-game reader only
+// reads UTF-8. Written to a temporary file first, the original is only removed once that worked.
+static void text_convert(const char *fn) {
+  show_loading();
+  unsigned len;
+  bool trunc;
+  const int enc = txt_load(fn, &len, &trunc);
+  if (enc < 0) {
+    spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
+    return;
+  }
+  if (enc == TxtUTF8) {
+    show_toast(msgs[lang_id][MSG_TXT_ISUTF8]);
+    return;
+  }
+  if (trunc) {
+    spop.alert_msg = msgs[lang_id][MSG_ERR_TOOBIG];
+    return;
+  }
+
+  char tmpfn[MAX_FN_LEN + 8];
+  npf_snprintf(tmpfn, sizeof(tmpfn), "%s.tmp", fn);
+  FIL fd;
+  bool ok = FR_OK == f_open(&fd, tmpfn, FA_WRITE | FA_CREATE_ALWAYS);
+  if (ok) {
+    for (unsigned p = 0; ok && p < len; ) {
+      uint8_t buf[512];
+      const unsigned n = MIN(len - p, sizeof(buf));
+      txt_mem(true);
+      for (unsigned i = 0; i < n; i++)
+        buf[i] = TXT_BUF[p + i];
+      txt_mem(false);
+      UINT wr;
+      ok = FR_OK == f_write(&fd, buf, n, &wr) && wr == n;
+      p += n;
+    }
+    ok = (FR_OK == f_close(&fd)) && ok;
+    if (ok)
+      ok = FR_OK == f_unlink(fn) && FR_OK == f_rename(tmpfn, fn);
+    else
+      f_unlink(tmpfn);
+  }
+
+  if (ok) {
+    show_toast(msgs[lang_id][MSG_TXT_CONVOK]);
+    browser_reload();      // (the size changed)
+  } else
+    spop.alert_msg = msgs[lang_id][MSG_ERR_GENERIC];
+}
+
 static void keypress_popup_filemgr(unsigned newkeys) {
   if (newkeys & KEY_BUTTUP)
     spop.selector = MAX(0, spop.selector - 1);
   if (newkeys & KEY_BUTTDOWN)
-    spop.selector = MIN(FiMgrCNT - 1, spop.selector + 1);
+    spop.selector = MIN((int)filemgr_rows() - 1, spop.selector + 1);
 
   if (newkeys & KEY_BUTTA) {
     t_centry *e = sdr_state->filefilter[smenu.browser.selector];
@@ -4068,6 +4898,16 @@ static void keypress_popup_filemgr(unsigned newkeys) {
           spop.alert_msg = msgs[lang_id][MSG_ERR_GENERIC];
       }
       spop.pop_num = POPUP_NONE;
+      break;
+
+    case FiMgrToUTF8:
+      {
+        char path[MAX_FN_LEN];
+        strcpy(path, smenu.browser.cpath);
+        strcat(path, e->fname);
+        spop.pop_num = POPUP_NONE;
+        text_convert(path);
+      }
       break;
 
     #ifdef SUPPORT_NORGAMES
@@ -4514,6 +5354,180 @@ static void keypress_popup_system(unsigned newkeys) {
     keypress_menu_info(newkeys);
 }
 
+// Text reader keys. The D-pad follows the page ("up" is up as the page is read). Reading: up/down
+// one line, left/right and L/R one page, START opens the menu, B closes the reader. Menu: up/down
+// pick, left/right change, A does it, START or B closes it (B goes back from the lists).
+static void txt_open_menu(void) {
+  tmenu.open = true;
+  tmenu.view = 0;
+  tmenu.pct = txt_pct(txt.top);
+}
+
+static void txt_go(unsigned off) {
+  txt.top = off < txt.start ? txt.start : off;
+  tmenu.open = false;
+}
+
+static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigned newkeys) {
+  if (tmenu.view) {
+    // Lists (chapters, bookmarks)
+    int mx, my, mw, mh;
+    unsigned rows;
+    txt_menu_rect(&mx, &my, &mw, &mh, &rows);
+    const int n = txt_list_len();
+    if (newkeys & KEY_BUTTB) {
+      tmenu.view = 0;
+      return;
+    }
+    if (up)
+      tmenu.lsel = MAX(0, tmenu.lsel - 1);
+    if (down)
+      tmenu.lsel = MIN(n - 1, tmenu.lsel + 1);
+    if (left)
+      tmenu.lsel = MAX(0, tmenu.lsel - (int)rows);
+    if (right)
+      tmenu.lsel = MIN(n - 1, tmenu.lsel + (int)rows);
+    if (tmenu.lsel < tmenu.lscr)
+      tmenu.lscr = tmenu.lsel;
+    if (tmenu.lsel >= tmenu.lscr + (int)rows)
+      tmenu.lscr = tmenu.lsel - rows + 1;
+
+    if (tmenu.view == 1 && (newkeys & KEY_BUTTA) && n)
+      txt_go(TXT_CHAP[tmenu.lsel]);
+    else if (tmenu.view == 2 && (newkeys & KEY_BUTTA)) {
+      if (tmenu.lsel == 0) {
+        // Add one (the newest first; the oldest goes away when there are too many)
+        bool dup = false;
+        for (unsigned i = 0; i < txt_marks.cnt; i++)
+          dup |= txt_marks.off[i] == txt.top;
+        if (!dup) {
+          memmove(&txt_marks.off[1], &txt_marks.off[0], (TXT_NMARKS - 1) * sizeof(uint32_t));
+          txt_marks.off[0] = txt.top;
+          txt_marks.cnt = MIN(TXT_NMARKS, txt_marks.cnt + 1);
+          txt_marks_save();
+        }
+        tmenu.lsel = 1;
+      }
+      else
+        txt_go(txt_marks.off[tmenu.lsel - 1]);
+    }
+    else if (tmenu.view == 2 && (newkeys & KEY_BUTTSEL) && tmenu.lsel > 0) {
+      memmove(&txt_marks.off[tmenu.lsel - 1], &txt_marks.off[tmenu.lsel],
+              (TXT_NMARKS - tmenu.lsel) * sizeof(uint32_t));
+      txt_marks.cnt--;
+      txt_marks_save();
+      tmenu.lsel = MIN(tmenu.lsel, (int)txt_marks.cnt);
+    }
+    return;
+  }
+
+  if (newkeys & (KEY_BUTTB | KEY_BUTTSTA)) {
+    tmenu.open = false;
+    return;
+  }
+  if (up)
+    tmenu.sel = (tmenu.sel + TmCNT - 1) % TmCNT;
+  if (down)
+    tmenu.sel = (tmenu.sel + 1) % TmCNT;
+  const int d = right ? 1 : left ? -1 : 0;
+  switch (tmenu.sel) {
+  case TmRot:   txt_rot = (txt_rot + 4 + d) & 3; break;
+  case TmSpace: txt_space = MAX(0, MIN(3, txt_space + d)); break;
+  case TmNight: if (d || (newkeys & KEY_BUTTA)) txt_night = !txt_night; break;
+  case TmAuto:  txt_auto = (txt_auto + 5 + d) % 5; txt_autot = frame_count; break;
+  case TmJump:
+    {
+      int v = tmenu.pct + d + ((newkeys & KEY_BUTTR) ? 10 : 0) - ((newkeys & KEY_BUTTL) ? 10 : 0);
+      tmenu.pct = MAX(0, MIN(100, v));
+      if (newkeys & KEY_BUTTA) {
+        const unsigned span = txt.len - txt.start;
+        unsigned t = txt.start + (unsigned)((uint64_t)span * tmenu.pct / 100);
+        txt_mem(true);
+        // (100%: the last page, by going back a page from the end)
+        if (t >= txt.len) {
+          t = txt.len;
+          for (unsigned i = 0; i < txt_rows() && t > txt.start; i++)
+            t = txt_prev_line(&txt_src, t, txt_tw());
+        } else
+          t = txt_para_start(&txt_src, t, 4096);
+        txt_mem(false);
+        txt_go(t);
+      }
+    }
+    break;
+  case TmChap:
+    if (newkeys & KEY_BUTTA) {
+      if (txt_nchap < 0)
+        txt_scan_chapters();
+      if (!txt_nchap)
+        show_toast(msgs[lang_id][MSG_TXM_NOCHAP]);
+      else {
+        // Start at the chapter being read
+        tmenu.view = 1;
+        tmenu.lsel = 0;
+        for (int i = 0; i < txt_nchap; i++)
+          if (TXT_CHAP[i] <= txt.top)
+            tmenu.lsel = i;
+        tmenu.lscr = MAX(0, tmenu.lsel - 2);
+      }
+    }
+    break;
+  case TmMarks:
+    if (newkeys & KEY_BUTTA) {
+      txt_marks_load();
+      tmenu.view = 2;
+      tmenu.lsel = tmenu.lscr = 0;
+    }
+    break;
+  }
+}
+
+static void keypress_popup_text(unsigned newkeys) {
+  // Physical key for page up/down/left/right, per turn
+  static const uint16_t dirs[4][4] = {
+    { KEY_BUTTUP,    KEY_BUTTDOWN,  KEY_BUTTLEFT,  KEY_BUTTRIGHT },
+    { KEY_BUTTRIGHT, KEY_BUTTLEFT,  KEY_BUTTUP,    KEY_BUTTDOWN  },
+    { KEY_BUTTDOWN,  KEY_BUTTUP,    KEY_BUTTRIGHT, KEY_BUTTLEFT  },
+    { KEY_BUTTLEFT,  KEY_BUTTRIGHT, KEY_BUTTDOWN,  KEY_BUTTUP    },
+  };
+  const uint16_t *d = dirs[txt_rot];
+  const bool up = newkeys & d[0], down = newkeys & d[1], left = newkeys & d[2], right = newkeys & d[3];
+  txt_autot = frame_count;          // (any key restarts the auto page turn wait)
+
+  if (tmenu.open) {
+    keypress_txt_menu(up, down, left, right, newkeys);
+    return;
+  }
+  if (newkeys & KEY_BUTTSTA) {
+    txt_open_menu();
+    return;
+  }
+  const bool pgup = left || (newkeys & KEY_BUTTL), pgdn = right || (newkeys & KEY_BUTTR);
+  if (!(up || down || pgup || pgdn))
+    return;
+
+  char tmp[TXT_LINE_MAX];
+  const unsigned tw = txt_tw();
+  txt_mem(true);
+  if (down) {
+    if (txt.next < txt.len)
+      txt.top = txt_line(&txt_src, txt.top, tw, tmp);
+  }
+  else if (up) {
+    if (txt.top > txt.start)
+      txt.top = MAX(txt.start, txt_prev_line(&txt_src, txt.top, tw));
+  }
+  else if (pgdn) {
+    if (txt.next < txt.len)
+      txt.top = txt.next;
+  }
+  else {
+    for (unsigned i = 0; i < txt_rows() && txt.top > txt.start; i++)
+      txt.top = MAX(txt.start, txt_prev_line(&txt_src, txt.top, tw));
+  }
+  txt_mem(false);
+}
+
 static void menu_keypress_inner(unsigned newkeys) {
   if (spop.alert_msg) {
     // Modal message pop up!
@@ -4568,8 +5582,10 @@ static void menu_keypress_inner(unsigned newkeys) {
     if (subcnt > 1 && (newkeys & KEY_BUTTR))
       spop.submenu = (spop.submenu + 1) % subcnt;
 
-    // Close pop-up on B button.
-    if (newkeys & KEY_BUTTB) {
+    // Close pop-up on B button (the text reader menu handles it itself).
+    if ((newkeys & KEY_BUTTB) && !(spop.pop_num == POPUP_TEXT && tmenu.open)) {
+      if (spop.pop_num == POPUP_TEXT)
+        text_close();       // (remembers the reading position)
       spop.pop_num = POPUP_NONE;
     }
     else {
@@ -4583,6 +5599,7 @@ static void menu_keypress_inner(unsigned newkeys) {
         keypress_popup_norwrite,
         keypress_popup_norload,
         #endif
+        keypress_popup_text,
         keypress_popup_system,
       };
       keyfns[spop.pop_num](newkeys);
