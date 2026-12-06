@@ -1276,6 +1276,7 @@ static t_txtsrc txt_src = { txt_getb, 0 };
 static uint8_t txt_rot = 0;            // Clockwise quarter turns (0..3)
 static uint8_t txt_space = 1;          // Line spacing (txt_space_px)
 static bool txt_night = false;         // Light text on a dark page
+static bool txt_full = false;          // Full screen: no top bar, no key hints
 static uint8_t txt_auto = 0;           // Auto page turn (txt_auto_s)
 static unsigned txt_autot;             // frame_count of the last page turn (or key)
 static const int8_t txt_space_px[4] = { -1, 0, 2, 4 };
@@ -1286,7 +1287,7 @@ static const uint8_t txt_auto_s[5] = { 0, 5, 10, 20, 30 };
 static uint8_t c_bg, c_bar, c_txt, c_hi;     // Colors of the page
 
 // Menu state
-enum { TmRot, TmSpace, TmNight, TmAuto, TmJump, TmChap, TmMarks, TmCNT };
+enum { TmRot, TmSpace, TmNight, TmFull, TmAuto, TmJump, TmChap, TmMarks, TmCNT };
 static struct {
   bool open;
   uint8_t view;        // 0: menu, 1: chapters, 2: bookmarks
@@ -1299,6 +1300,15 @@ static struct {
 #define TXT_CHAP        ((volatile uint32_t*)(ROM_HISCRATCH_U8 + 0xB00000))
 #define TXT_CHAP_MAX    4096
 static int txt_nchap = -1;             // -1: not looked for yet
+
+// The page under the menu, kept in the scratch SDRAM while the menu is open: the menu is redrawn
+// on top of a copy of it (drawing a turned page takes a while).
+#define TXT_PAGE        (ROM_HISCRATCH_U8 + 0xB10000)
+static struct {
+  bool ok;
+  uint32_t top;
+  uint8_t rot, space, night, full, hint;
+} txt_pc;
 
 // Bookmarks of the current file
 #define TXT_NMARKS      8
@@ -1490,6 +1500,7 @@ static void text_open(const char *fn) {
   txt_mem(false);
   txt.top = txt.next = pos;
   txt_nchap = -1;               // (chapters are looked for when asked)
+  txt_pc.ok = false;
   tmenu.open = false;
   txt_autot = frame_count;
   spop.pop_num = POPUP_TEXT;
@@ -3597,7 +3608,9 @@ static inline unsigned txt_pw(void) { return (txt_rot & 1) ? SCREEN_HEIGHT : SCR
 static inline unsigned txt_ph(void) { return (txt_rot & 1) ? SCREEN_WIDTH : SCREEN_HEIGHT; }
 static inline unsigned txt_tw(void) { return txt_pw() - 2 * TXT_X; }        // Text width
 static inline unsigned txt_rh(void) { return lay.rowh + txt_space_px[txt_space]; }
-static inline unsigned txt_rows(void) { return (txt_ph() - lay.y0 - lay.footer_h) / txt_rh(); }
+static inline unsigned txt_y0(void) { return txt_full ? 2 : lay.y0; }
+static inline unsigned txt_fh(void) { return txt_full ? 0 : lay.footer_h; }
+static inline unsigned txt_rows(void) { return (txt_ph() - txt_y0() - txt_fh()) / txt_rh(); }
 
 static void txt_colors(void) {
   if (txt_night) {
@@ -3798,10 +3811,44 @@ static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
   return di && total <= 36;
 }
 
+// True if the two lines start the same way (a table of contents line and its chapter heading:
+// the contents line may have more after the title, page numbers and such).
+static bool txt_same_start(unsigned a, unsigned b) {
+  unsigned i = 0;
+  while (hd_space((const uint8_t*)&TXT_BUF[a], 12, &i));
+  a += i;
+  i = 0;
+  while (hd_space((const uint8_t*)&TXT_BUF[b], 12, &i));
+  b += i;
+  unsigned k = 0;
+  for (; k < 48 && a + k < txt.len && b + k < txt.len; k++) {
+    const uint8_t x = TXT_BUF[a + k], y = TXT_BUF[b + k];
+    if (x == '\n' || x == '\r' || y == '\n' || y == '\r')
+      break;
+    if (x != y)
+      return false;
+  }
+  return k >= 6;
+}
+
+// Headings found one after the other (no text in between) from TXT_CHAP[run]: a few of them are a
+// chapter and its sections, all kept. Many are a table of contents: dropped, unless the last one
+// is the first chapter itself (the contents were followed by the chapter heading right away).
+static void txt_chap_run(int run) {
+  if (txt_nchap - run < 5)
+    return;
+  const unsigned last = TXT_CHAP[txt_nchap - 1];
+  const bool same = txt_same_start(TXT_CHAP[run], last);
+  txt_nchap = run;
+  if (same)
+    TXT_CHAP[txt_nchap++] = last;
+}
+
 static void txt_scan_chapters(void) {
   show_loading();
   txt_nchap = 0;
   bool body = true;                    // Some text since the last heading
+  int run = 0;                         // First heading after the last text
   txt_mem(true);
   unsigned p = txt.start;
   while (p < txt.len && txt_nchap < TXT_CHAP_MAX) {
@@ -3813,16 +3860,20 @@ static void txt_scan_chapters(void) {
     while (e < txt.len && TXT_BUF[e] != '\n')
       e++;
     if (txt_is_heading(ln, n, e - p)) {
-      if (!body && txt_nchap)
-        txt_nchap--;                   // (the previous one was a table of contents line)
+      if (body)
+        run = txt_nchap;
       TXT_CHAP[txt_nchap++] = p;
       body = false;
     } else {
       for (unsigned k = 0; k < n && !body; k++)
         body = ln[k] != ' ' && ln[k] != '\t' && ln[k] != '\r' && ln[k] != 0xE3 && ln[k] != 0x80;
+      if (body)
+        txt_chap_run(run);
     }
     p = e + 1;
   }
+  if (!body)
+    txt_chap_run(run);
   txt_mem(false);
 }
 
@@ -3904,6 +3955,7 @@ static void render_txt_menu(volatile uint8_t *frame) {
       case TmRot:   npf_snprintf(val, sizeof(val), "< %u\xc2\xb0 >", txt_rot * 90U); v = val; break;
       case TmSpace: npf_snprintf(val, sizeof(val), "< %s >", msgs[lang_id][MSG_TXM_SP0 + txt_space]); v = val; break;
       case TmNight: v = msgs[lang_id][txt_night ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED]; break;
+      case TmFull:  v = msgs[lang_id][txt_full ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED]; break;
       case TmAuto:
         if (txt_auto)
           npf_snprintf(val, sizeof(val), msgs[lang_id][MSG_TXM_SECS], txt_auto_s[txt_auto]);
@@ -3915,7 +3967,7 @@ static void render_txt_menu(volatile uint8_t *frame) {
       default:      v = "\xe2\x96\xb8"; break;     // ▸
       }
       static const uint16_t labels[TmCNT] = {
-        MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_NIGHT, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
+        MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_NIGHT, MSG_TXM_FULL, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
       };
       txt_row(frame, ly, mx + 4, mx + mw - 4, bg, msgs[lang_id][labels[idx]], v);
     }
@@ -3940,24 +3992,39 @@ static void render_txt_menu(volatile uint8_t *frame) {
 
 static void render_text_popup(volatile uint8_t *frame) {
   static const char * const encs[] = { "UTF-8", "UTF-16", "UTF-16", "GBK" };
-  const unsigned pw = txt_pw(), ph = txt_ph(), fh = lay.footer_h, rh = txt_rh();
+  const unsigned pw = txt_pw(), ph = txt_ph(), fh = txt_fh(), rh = txt_rh();
   txt_colors();
+
+  // With the menu open the page stays the same: copy it back instead of drawing it again
+  const uint8_t hint = tmenu.open && tmenu.view == 2;
+  if (tmenu.open && txt_pc.ok && txt_pc.top == txt.top && txt_pc.rot == txt_rot &&
+      txt_pc.space == txt_space && txt_pc.night == txt_night && txt_pc.full == txt_full &&
+      txt_pc.hint == hint) {
+    txt_mem(true);
+    dma_memcpy16(frame, (const void*)TXT_PAGE, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+    txt_mem(false);
+    render_txt_menu(frame);
+    return;
+  }
+
   dma_memset16(&frame[0], dup8(c_bg), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
 
   // Top bar
-  char info[24];
-  npf_snprintf(info, sizeof(info), "%s  %u%%", encs[txt.enc & 3], txt_pct(txt.top));
-  const unsigned iw = font_width(info);
-  txt_rect(frame, 0, 0, pw, 16, c_bar);
-  txl_begin(c_bar);
-  txl_put(file_basename(txt.path), TXT_X, pw - 3 * TXT_X - iw, c_txt);
-  txl_put(info, pw - TXT_X - iw, iw, c_txt);
-  txl_end(frame, 0, 0, pw);
+  if (!txt_full) {
+    char info[24];
+    npf_snprintf(info, sizeof(info), "%s  %u%%", encs[txt.enc & 3], txt_pct(txt.top));
+    const unsigned iw = font_width(info);
+    txt_rect(frame, 0, 0, pw, 16, c_bar);
+    txl_begin(c_bar);
+    txl_put(file_basename(txt.path), TXT_X, pw - 3 * TXT_X - iw, c_txt);
+    txl_put(info, pw - TXT_X - iw, iw, c_txt);
+    txl_end(frame, 0, 0, pw);
+  }
 
   // The text (taller rows keep the text in their middle)
   char line[TXT_LINE_MAX];
   unsigned p = txt.top;
-  const unsigned rows = txt_rows(), tw = txt_tw();
+  const unsigned rows = txt_rows(), tw = txt_tw(), y0 = txt_y0();
   const int dy = rh > lay.rowh ? (int)(rh - lay.rowh) / 2 : 0;
   for (unsigned i = 0; i < rows && p < txt.len; i++) {
     txt_mem(true);
@@ -3965,18 +4032,31 @@ static void render_text_popup(volatile uint8_t *frame) {
     txt_mem(false);
     txl_begin(c_bg);
     txl_put(line, TXT_X, tw, c_txt);
-    txl_end(frame, lay.y0 + i * rh + dy - lay.cell_dy, 0, pw);
+    txl_end(frame, y0 + i * rh + dy - lay.cell_dy, 0, pw);
   }
   txt.next = p;
 
   // Key hints
-  txt_rect(frame, 0, ph - fh, pw, fh, c_bar);
-  txl_begin(c_bar);
-  txl_put(msgs[lang_id][tmenu.open && tmenu.view == 2 ? MSG_TXM_MHINT : MSG_TXT_HINT], TXT_X, tw, c_txt);
-  txl_end(frame, ph - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, pw);
+  if (!txt_full) {
+    txt_rect(frame, 0, ph - fh, pw, fh, c_bar);
+    txl_begin(c_bar);
+    txl_put(msgs[lang_id][hint ? MSG_TXM_MHINT : MSG_TXT_HINT], TXT_X, tw, c_txt);
+    txl_end(frame, ph - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, pw);
+  }
 
-  if (tmenu.open)
+  if (tmenu.open) {
+    txt_mem(true);
+    dma_memcpy16(TXT_PAGE, (const void*)frame, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+    txt_mem(false);
+    txt_pc.ok = true;
+    txt_pc.top = txt.top;
+    txt_pc.rot = txt_rot;
+    txt_pc.space = txt_space;
+    txt_pc.night = txt_night;
+    txt_pc.full = txt_full;
+    txt_pc.hint = hint;
     render_txt_menu(frame);
+  }
 }
 
 // Pop-ups drawn as a window on top of the page (the page is dimmed around them).
@@ -5380,7 +5460,7 @@ static void txt_open_menu(void) {
 }
 
 static void txt_go(unsigned off) {
-  txt.top = off < txt.start ? txt.start : off;
+  txt.top = (off < txt.start || off >= txt.len) ? txt.start : off;
   tmenu.open = false;
 }
 
@@ -5408,8 +5488,12 @@ static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigne
     if (tmenu.lsel >= tmenu.lscr + (int)rows)
       tmenu.lscr = tmenu.lsel - rows + 1;
 
-    if (tmenu.view == 1 && (newkeys & KEY_BUTTA) && n)
-      txt_go(TXT_CHAP[tmenu.lsel]);
+    if (tmenu.view == 1 && (newkeys & KEY_BUTTA) && n) {
+      txt_mem(true);                   // (the chapter list is in the SDRAM)
+      const unsigned off = TXT_CHAP[tmenu.lsel];
+      txt_mem(false);
+      txt_go(off);
+    }
     else if (tmenu.view == 2 && (newkeys & KEY_BUTTA)) {
       if (tmenu.lsel == 0) {
         // Add one (the newest first; the oldest goes away when there are too many)
@@ -5450,6 +5534,7 @@ static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigne
   case TmRot:   txt_rot = (txt_rot + 4 + d) & 3; break;
   case TmSpace: txt_space = MAX(0, MIN(3, txt_space + d)); break;
   case TmNight: if (d || (newkeys & KEY_BUTTA)) txt_night = !txt_night; break;
+  case TmFull:  if (d || (newkeys & KEY_BUTTA)) txt_full = !txt_full; break;
   case TmAuto:  txt_auto = (txt_auto + 5 + d) % 5; txt_autot = frame_count; break;
   case TmJump:
     {
@@ -5481,9 +5566,11 @@ static void keypress_txt_menu(bool up, bool down, bool left, bool right, unsigne
         // Start at the chapter being read
         tmenu.view = 1;
         tmenu.lsel = 0;
+        txt_mem(true);
         for (int i = 0; i < txt_nchap; i++)
           if (TXT_CHAP[i] <= txt.top)
             tmenu.lsel = i;
+        txt_mem(false);
         tmenu.lscr = MAX(0, tmenu.lsel - 2);
       }
     }
@@ -5516,6 +5603,10 @@ static void keypress_popup_text(unsigned newkeys) {
   }
   if (newkeys & KEY_BUTTSTA) {
     txt_open_menu();
+    return;
+  }
+  if (newkeys & KEY_BUTTSEL) {
+    txt_rot = (txt_rot + 1) & 3;       // A quarter turn clockwise
     return;
   }
   const bool pgup = left || (newkeys & KEY_BUTTL), pgdn = right || (newkeys & KEY_BUTTR);
