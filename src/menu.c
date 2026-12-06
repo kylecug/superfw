@@ -5382,10 +5382,11 @@ static void keypress_menu_settings(unsigned newkeys) {
 }
 
 static void keypress_menu_tools(unsigned newkeys) {
+  // (wraps around at the ends, like the other pages of the window)
   if (newkeys & KEY_BUTTUP)
-    smenu.tools.selector = MAX(0, smenu.tools.selector - 1);
+    smenu.tools.selector = smenu.tools.selector ? smenu.tools.selector - 1 : ToolsMAX - 1;
   if (newkeys & KEY_BUTTDOWN)
-    smenu.tools.selector = MIN(ToolsMAX - 1, smenu.tools.selector + 1);
+    smenu.tools.selector = smenu.tools.selector + 1 < ToolsMAX ? smenu.tools.selector + 1 : 0;
 
   if (newkeys & KEY_BUTTA) {
     if (smenu.tools.selector == ToolsSDRAMTest) {

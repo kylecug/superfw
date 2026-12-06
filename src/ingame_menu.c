@@ -691,6 +691,19 @@ void draw_main_menu(uint8_t *fb, unsigned framen) {
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_Y0 + MAIN_DY*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN7_SLEEP],      fb, 24, MAIN_Y0 + MAIN_DY*6, HI_COLOR);
 
+  // A short description of each entry, dimmed, on the right
+  static const uint8_t lbls[7] = { IMENU_MAIN6_GUIDE, IMENU_MAIN1_RESET, IMENU_MAIN2_FLUSH_SAVE, IMENU_MAIN3_SSTATE,
+                                   IMENU_MAIN4_RTC, IMENU_MAIN5_CHEATS, IMENU_MAIN7_SLEEP };
+  static const uint8_t dscs[7] = { IMENU_DSC_GUIDE, IMENU_DSC_RESET, IMENU_DSC_SAVE, IMENU_DSC_SSTATE,
+                                   IMENU_DSC_RTC, IMENU_DSC_CHEATS, IMENU_DSC_SLEEP };
+  for (unsigned i = 0; i < 7; i++) {
+    const char *d = msgs[ingame_menu_lang][dscs[i]];
+    const int room = BAR_X1 - 8 - (24 + font_width(msgs[ingame_menu_lang][lbls[i]]) + 10);
+    const int w = MIN((int)font_width(d), room);
+    if (w > 0)
+      draw_text_ovf(d, fb, BAR_X1 - 8 - w, MAIN_Y0 + MAIN_DY*i, w, SH_COLOR);
+  }
+
   // Play time, on the right of the logo
   if (play_secs) {
     char tmp[32];

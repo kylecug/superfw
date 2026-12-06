@@ -345,6 +345,13 @@ en_menu_strings = [
   "IMENU_MAIN5_CHEATS":     "Cheats",
   "IMENU_MAIN6_GUIDE":      "Text guide",
   "IMENU_MAIN7_SLEEP":      "Sleep",
+  "IMENU_DSC_GUIDE":        "The ROM's .txt",
+  "IMENU_DSC_RESET":        "Restart or quit",
+  "IMENU_DSC_SAVE":         "Write it now",
+  "IMENU_DSC_SSTATE":       "Save/load anywhere",
+  "IMENU_DSC_RTC":          "Set the game clock",
+  "IMENU_DSC_CHEATS":       "Codes on/off",
+  "IMENU_DSC_SLEEP":        "Wake: L+R+SELECT",
   "IMENU_PLAYTIME":         "Played %uh%02um",
   "IMENU_SLEEP_MSG":        "Hold L+R+SELECT to wake up",
   "IMENU_TXT_NONE":         "No .txt with the ROM name",      # igm-alertmsg
