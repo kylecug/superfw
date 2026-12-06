@@ -1294,8 +1294,9 @@ static inline void txt_mem(bool on) {
 static t_txtsrc txt_src = { txt_getb, 0 };
 
 static uint8_t txt_rot = 0;            // Clockwise quarter turns (0..3)
+#define TXT_THEMES      5              // Day, night, parchment, book, eye care green (then: menu theme)
 static uint8_t txt_space = 1;          // Line spacing (txt_space_px)
-static bool txt_night = false;         // Light text on a dark page
+static uint8_t txt_theme = TXT_THEMES; // Page colors: one of txt_colors(), TXT_THEMES: the menu theme
 static bool txt_full = false;          // Full screen: no top bar, no key hints
 static uint8_t txt_auto = 0;           // Auto page turn (txt_auto_s)
 static unsigned txt_autot;             // frame_count of the last page turn (or key)
@@ -1309,7 +1310,7 @@ static const uint8_t txt_auto_s[5] = { 0, 5, 10, 20, 30 };
 static uint8_t c_bg, c_bar, c_txt, c_hi;     // Colors of the page
 
 // Menu state
-enum { TmRot, TmSpace, TmNight, TmFull, TmAuto, TmJump, TmChap, TmMarks, TmCNT };
+enum { TmRot, TmSpace, TmTheme, TmFull, TmAuto, TmJump, TmChap, TmMarks, TmCNT };
 static struct {
   bool open;
   uint8_t view;        // 0: menu, 1: chapters, 2: bookmarks
@@ -1329,7 +1330,7 @@ static int txt_nchap = -1;             // -1: not looked for yet
 static struct {
   bool ok;
   uint32_t top;
-  uint8_t rot, space, night, full, hint;
+  uint8_t rot, space, theme, full, hint;
 } txt_pc;
 
 // Bookmarks of the current file
@@ -3652,11 +3653,17 @@ static inline unsigned txt_fh(void) { return txt_full ? 0 : lay.footer_h; }
 static inline unsigned txt_rows(void) { return (txt_ph() - txt_y0() - txt_fh()) / txt_rh(); }
 
 static void txt_colors(void) {
-  if (txt_night) {
-    MEM_PALETTE[248] = 0x0842;     // Page (dark grey)
-    MEM_PALETTE[249] = 0x14A5;     // Bars
-    MEM_PALETTE[250] = 0x4E73;     // Text (light grey)
-    MEM_PALETTE[251] = 0x2529;     // Highlight
+  // Page, bars, text, highlight
+  static const uint16_t pal[TXT_THEMES][4] = {
+    { 0x7BDE, 0x6739, 0x0C63, 0x56B5 },     // Day: near white page, dark grey text
+    { 0x0842, 0x14A5, 0x4E73, 0x2529 },     // Night: dark grey page, light grey text
+    { 0x575D, 0x42D9, 0x0CC8, 0x471A },     // Parchment: yellowed paper, dark brown ink
+    { 0x6FBE, 0x5F5B, 0x0C85, 0x637C },     // Book: cream paper, near black text
+    { 0x67B9, 0x5734, 0x10C3, 0x5B56 },     // Eye care: pale green page, dark green text
+  };
+  if (txt_theme < TXT_THEMES) {
+    for (unsigned i = 0; i < 4; i++)
+      MEM_PALETTE[248 + i] = pal[txt_theme][i];
     c_bg = 248; c_bar = 249; c_txt = 250; c_hi = 251;
   } else {
     c_bg = BG_COLOR; c_bar = FG_COLOR; c_txt = FT_COLOR; c_hi = HI_COLOR;
@@ -4082,7 +4089,7 @@ static void render_txt_menu(volatile uint8_t *frame) {
       switch (idx) {
       case TmRot:   npf_snprintf(val, sizeof(val), "< %u\xc2\xb0 >", txt_rot * 90U); v = val; break;
       case TmSpace: npf_snprintf(val, sizeof(val), "< %s >", msgs[lang_id][MSG_TXM_SP0 + txt_space]); v = val; break;
-      case TmNight: v = msgs[lang_id][txt_night ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED]; break;
+      case TmTheme: npf_snprintf(val, sizeof(val), "< %s >", msgs[lang_id][MSG_TXM_TH0 + txt_theme]); v = val; break;
       case TmFull:  v = msgs[lang_id][txt_full ? MSG_KNOB_ENABLED : MSG_KNOB_DISABLED]; break;
       case TmAuto:
         if (txt_auto)
@@ -4095,7 +4102,7 @@ static void render_txt_menu(volatile uint8_t *frame) {
       default:      v = "\xe2\x96\xb8"; break;     // ▸
       }
       static const uint16_t labels[TmCNT] = {
-        MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_NIGHT, MSG_TXM_FULL, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
+        MSG_TXM_ROT, MSG_TXM_SPACE, MSG_TXM_THEME, MSG_TXM_FULL, MSG_TXM_AUTO, MSG_TXM_JUMP, MSG_TXM_CHAP, MSG_TXM_MARKS,
       };
       txt_row(frame, ly, mx + 4, mx + mw - 4, msgs[lang_id][labels[idx]], v);
     }
@@ -4128,7 +4135,7 @@ static void render_text_popup(volatile uint8_t *frame) {
   // With the menu open the page stays the same: copy it back instead of drawing it again
   const uint8_t hint = tmenu.open && tmenu.view == 2;
   if (tmenu.open && txt_pc.ok && txt_pc.top == txt.top && txt_pc.rot == txt_rot &&
-      txt_pc.space == txt_space && txt_pc.night == txt_night && txt_pc.full == txt_full &&
+      txt_pc.space == txt_space && txt_pc.theme == txt_theme && txt_pc.full == txt_full &&
       txt_pc.hint == hint) {
     txt_mem(true);
     dma_memcpy16(frame, (const void*)TXT_PAGE, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
@@ -4182,7 +4189,7 @@ static void render_text_popup(volatile uint8_t *frame) {
     txt_pc.top = txt.top;
     txt_pc.rot = txt_rot;
     txt_pc.space = txt_space;
-    txt_pc.night = txt_night;
+    txt_pc.theme = txt_theme;
     txt_pc.full = txt_full;
     txt_pc.hint = hint;
     render_txt_menu(frame);
@@ -5665,7 +5672,7 @@ SIZE_OPT static void keypress_txt_menu(bool up, bool down, bool left, bool right
   switch (tmenu.sel) {
   case TmRot:   txt_rot = (txt_rot + 4 + d) & 3; break;
   case TmSpace: txt_space = MAX(0, MIN(3, txt_space + d)); break;
-  case TmNight: if (d || (newkeys & KEY_BUTTA)) txt_night = !txt_night; break;
+  case TmTheme: txt_theme = (txt_theme + TXT_THEMES + 1 + (d ? d : (newkeys & KEY_BUTTA) ? 1 : 0)) % (TXT_THEMES + 1); break;
   case TmFull:  if (d || (newkeys & KEY_BUTTA)) txt_full = !txt_full; break;
   case TmAuto:  txt_auto = (txt_auto + 5 + d) % 5; txt_autot = frame_count; break;
   case TmJump:
