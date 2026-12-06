@@ -1265,6 +1265,10 @@ static void guide_layout(void) {
   guide_next = p;
 }
 
+// The position is also saved a few seconds after the last move (the console may be switched off
+// with the guide open)
+static unsigned guide_saved, guide_moved;
+
 bool action_guide_menu() {
   if (!guide_file[0])
     return false;
@@ -1294,6 +1298,7 @@ bool action_guide_menu() {
   while (pos > guide_start && (guide_getb(pos) & 0xC0) == 0x80)
     pos--;
   guide_top = pos;
+  guide_saved = pos;
 
   submenu = MenuGuide;
   copt = 0;
@@ -1304,6 +1309,7 @@ bool action_guide_menu() {
 static void guide_close(void) {
   set_supercard_mode(MAPPED_SDRAM, true, true);
   txt_pos_save(guide_file, guide_top);
+  guide_saved = guide_top;
   f_close(&guide_fd);
   set_supercard_mode(MAPPED_SDRAM, true, false);
 }
@@ -1316,8 +1322,17 @@ static unsigned guide_prev(unsigned off) {
 // Up/down one line, left/right one page, L/R a tenth of the text.
 void guidekey(uint16_t keyp) {
   const unsigned old = guide_top, rows = guide_rows();
-  if (!(keyp & (DIR_KEYS | KEY_BUTTL | KEY_BUTTR)))
-    return;           // (called every frame)
+  if (!(keyp & (DIR_KEYS | KEY_BUTTL | KEY_BUTTR))) {
+    // (called every frame)
+    if (guide_top != guide_saved && vframes - guide_moved >= 180) {
+      set_supercard_mode(MAPPED_SDRAM, true, true);
+      txt_pos_save(guide_file, guide_top);
+      set_supercard_mode(MAPPED_SDRAM, true, false);
+      guide_saved = guide_top;
+    }
+    return;
+  }
+  guide_moved = vframes;
   set_supercard_mode(MAPPED_SDRAM, true, false);
   if (keyp & KEY_BUTTDOWN) {
     if (guide_next < guide_src.len && rows > 1)

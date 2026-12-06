@@ -1299,6 +1299,8 @@ static bool txt_night = false;         // Light text on a dark page
 static bool txt_full = false;          // Full screen: no top bar, no key hints
 static uint8_t txt_auto = 0;           // Auto page turn (txt_auto_s)
 static unsigned txt_autot;             // frame_count of the last page turn (or key)
+static uint32_t txt_saved;             // Position written to the SD card last
+#define TXT_SAVE_IDLE   180            // Frames without keys before a new position is saved
 static const int8_t txt_space_px[4] = { -1, 0, 2, 4 };
 static const uint8_t txt_auto_s[5] = { 0, 5, 10, 20, 30 };
 // The line buffer lives in unused sprite VRAM (after the icons, before the selector tile at the
@@ -1519,6 +1521,7 @@ SIZE_OPT static void text_open(const char *fn) {
     pos--;
   txt_mem(false);
   txt.top = txt.next = pos;
+  txt_saved = pos;
   txt_nchap = -1;               // (chapters are looked for when asked)
   txt_pc.ok = false;
   tmenu.open = false;
@@ -3504,6 +3507,13 @@ bool menu_background(void) {
     if (txt.next < txt.len)
       txt.top = txt.next;
     return true;
+  }
+  // The reading position is saved a while after the last page turn too (not only when the reader
+  // is closed: the console may well be switched off while reading)
+  if (spop.pop_num == POPUP_TEXT && txt.top != txt_saved && frame_count - txt_autot >= TXT_SAVE_IDLE) {
+    txt_pos_save(txt.path, txt.top);
+    txt_saved = txt.top;
+    return false;
   }
   if (!menu_ready || !ui_art)
     return false;
