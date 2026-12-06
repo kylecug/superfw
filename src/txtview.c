@@ -189,3 +189,69 @@ void txt_pos_save(const char *path, uint32_t off) {
   f_write(&fd, tbl, cnt * sizeof(t_txtpos), &wr);
   f_close(&fd);
 }
+
+#define PLAYTIME_FILE    "/.superfw/playtime.bin"
+#define PLAYTIME_RECS    512
+
+typedef struct {
+  uint32_t key, secs;
+} t_playtime;
+
+uint32_t playtime_key(const char *path) {
+  char tmp[256];
+  unsigned n = 0, dot = 0;
+  for (; path[n] && n < sizeof(tmp) - 1; n++) {
+    tmp[n] = path[n];
+    if (path[n] == '.')
+      dot = n;
+    else if (path[n] == '/')
+      dot = 0;
+  }
+  tmp[dot ? dot : n] = 0;
+  return txt_path_hash(tmp);
+}
+
+static unsigned playtime_read(t_playtime *tbl) {
+  FIL fd;
+  UINT rd = 0;
+  if (FR_OK != f_open(&fd, PLAYTIME_FILE, FA_READ))
+    return 0;
+  if (FR_OK != f_read(&fd, tbl, PLAYTIME_RECS * sizeof(t_playtime), &rd))
+    rd = 0;
+  f_close(&fd);
+  return rd / sizeof(t_playtime);
+}
+
+uint32_t playtime_get(uint32_t key) {
+  t_playtime tbl[PLAYTIME_RECS];
+  const unsigned n = playtime_read(tbl);
+  for (unsigned i = 0; i < n; i++)
+    if (tbl[i].key == key)
+      return tbl[i].secs;
+  return 0;
+}
+
+uint32_t playtime_add(uint32_t key, uint32_t secs) {
+  t_playtime tbl[PLAYTIME_RECS];
+  unsigned n = playtime_read(tbl), i = 0;
+  while (i < n && tbl[i].key != key)
+    i++;
+  if (i == n) {
+    if (n == PLAYTIME_RECS)
+      i = n - 1;            // (full: the last one goes)
+    else
+      n++;
+    tbl[i].key = key;
+    tbl[i].secs = 0;
+  }
+  tbl[i].secs += secs;
+  if (secs) {
+    FIL fd;
+    if (FR_OK == f_open(&fd, PLAYTIME_FILE, FA_WRITE | FA_CREATE_ALWAYS)) {
+      UINT wr;
+      f_write(&fd, tbl, n * sizeof(t_playtime), &wr);
+      f_close(&fd);
+    }
+  }
+  return tbl[i].secs;
+}

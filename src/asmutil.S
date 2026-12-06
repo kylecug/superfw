@@ -285,6 +285,16 @@ START_ARM_FUNC(test_fast_ewram)
   .word 0xDEADBEEF, 0x0BADC0DE, 0xABAD1DEA, 0xDAB1D6F0
 
 
+// Sets the play time counter of the in-game menu (r8 of the FIQ mode, counted on every V-blank).
+START_ARM_FUNC(set_fiq_r8)
+  mrs r1, cpsr
+  bic r2, r1, $0x1F
+  orr r2, r2, $0xD1
+  msr cpsr_c, r2
+  mov r8, r0
+  msr cpsr_c, r1
+  bx lr
+
 START_ARM_FUNC(launch_reset)
   // Check arg[1], if non-zero, overclock EWRAM
   cmp r1, $0

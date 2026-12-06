@@ -179,6 +179,8 @@ void load_ingame_menu(
   }
   memcpy32(igm->guide_file, guide, sizeof(igm->guide_file));
 
+  set_fiq_r8(0);                              // Play time counter (counted by the in-game menu)
+
   set_supercard_mode(MAPPED_SDRAM, true, true);
 }
 

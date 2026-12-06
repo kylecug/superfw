@@ -228,6 +228,10 @@ en_strings = [
   "MSG_FMGR_DEL":    "Delete file/directory",
   "MSG_FMGR_TOUTF8": "Convert to UTF-8",
   "MSG_BTN_REBOOT":  "Reboot",
+  "MSG_SW_ON":       "☑ On",
+  "MSG_SW_OFF":      "☐ Off",
+  "MSG_TOOLS6_REBOOT": "Reboot",
+  "MSG_Q_REBOOT":    "Reboot now? Settings that were not saved are lost",
   "MSG_BTN_BACK":    "Back",
   "MSG_TXT_ISUTF8":  "The file is UTF-8 already",
   "MSG_TXT_CONVOK":  "Converted to UTF-8",
@@ -339,6 +343,9 @@ en_menu_strings = [
   "IMENU_MAIN4_RTC":        "RTC clock",
   "IMENU_MAIN5_CHEATS":     "Cheats",
   "IMENU_MAIN6_GUIDE":      "Text guide",
+  "IMENU_MAIN7_SLEEP":      "Sleep",
+  "IMENU_PLAYTIME":         "Played %uh%02um",
+  "IMENU_SLEEP_MSG":        "Hold L+R+SELECT to wake up",
   "IMENU_TXT_NONE":         "No .txt with the ROM name",      # igm-alertmsg
   "IMENU_TXT_NOTUTF8":      "Not UTF-8, convert it first",    # igm-alertmsg
 

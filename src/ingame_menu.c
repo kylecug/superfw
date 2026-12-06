@@ -52,6 +52,8 @@ extern uint32_t spill_addr;                      // Spill buffer that gets reloa
 extern char savefile_pattern[256];
 extern char savestate_pattern[256];
 extern char guide_file[256];                     // Text guide (.txt next to the ROM)
+uint32_t fiq_frames_swap(uint32_t keep);         // Play time counter (V-blanks), see ingame.S
+static uint32_t play_secs;                       // Play time of the game (seconds)
 
 void reset_game();
 void reset_fw();
@@ -659,13 +661,21 @@ void draw_popup(uint8_t *fb) {
 
 void draw_main_menu(uint8_t *fb, unsigned framen) {
   bool havess = num_mem_savestates || num_dsk_savestates;
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN0_BACK_GAME],  fb, 24, MAIN_Y0 + MAIN_DY*0, HI_COLOR);
+  // (no "resume game" entry: B goes back to the game)
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN6_GUIDE],      fb, 24, MAIN_Y0 + MAIN_DY*0, !guide_file[0] ? SH_COLOR : HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, MAIN_Y0 + MAIN_DY*1, HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, MAIN_Y0 + MAIN_DY*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, MAIN_Y0 + MAIN_DY*3, !havess ? SH_COLOR : HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, MAIN_Y0 + MAIN_DY*4, !has_rtc_support ? SH_COLOR : HI_COLOR);
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_Y0 + MAIN_DY*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN6_GUIDE],      fb, 24, MAIN_Y0 + MAIN_DY*6, !guide_file[0] ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN7_SLEEP],      fb, 24, MAIN_Y0 + MAIN_DY*6, HI_COLOR);
+
+  // Play time, on the right of the logo
+  if (play_secs) {
+    char tmp[32];
+    npf_snprintf(tmp, sizeof(tmp), msgs[ingame_menu_lang][IMENU_PLAYTIME], play_secs / 3600, (play_secs / 60) % 60);
+    draw_text(tmp, fb, SCREEN_WIDTH - 6 - font_width(tmp), 4, HI_COLOR);
+  }
 
   selbarpos = MAIN_Y0 + MAIN_DY*copt;
 }
@@ -1310,14 +1320,57 @@ const menu_action_fn guideacts[] = {
   NULL,
 };
 
+// Sleep: the screen goes off and the CPU stops (BIOS Stop, the lowest power mode) until L+R+SELECT
+// are held, then the game goes on. The keypad interrupt wakes the CPU up; IME stays off so no
+// interrupt handler runs (the game's ones are not touched). The sound is silent already (the menu
+// stopped it), and SOUNDCNT_X must not be cleared (that resets all the sound registers).
+#define REG_KEYCNT_     (*((volatile uint16_t *) 0x04000132))
+#define KEYS_ALL        0x03FF
+#define WAKE_KEYS       (KEY_BUTTL | KEY_BUTTR | KEY_BUTTSEL)
+
+static void wait_frame(void) {
+  while (REG_VCOUNT != 160);
+  while (REG_VCOUNT == 160);
+}
+
+bool action_sleep() {
+  // Message on the frame on screen (and no selection bar), then wait a moment and for all the
+  // keys to be released (a held key could wake it up right away)
+  uint8_t *fb = (uint8_t*)&MEM_VRAM_U8[(REG_DISPCNT & 0x10) ? 0xA000 : 0];
+  fast_mem_clr_256((uint16_t*)fb, dup16(dup8(BG_COLOR)), SCREEN_WIDTH * SCREEN_HEIGHT);
+  draw_text_center(msgs[ingame_menu_lang][IMENU_SLEEP_MSG], fb, SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2 - 8, HI_COLOR);
+  for (unsigned i = 0; i < 16; i++)
+    MEM_OAM[i * 4] = 0x0200;
+  for (unsigned f = 0; f < 60 || (~REG_KEYINPUT & KEYS_ALL); f++)
+    wait_frame();
+
+  const uint16_t dispcnt = REG_DISPCNT, ie = REG_IE, ime = REG_IME, keycnt = REG_KEYCNT_;
+  REG_IME = 0;
+  REG_DISPCNT = dispcnt | 0x80;                  // Forced blank before stopping
+  REG_KEYCNT_ = 0xC000 | WAKE_KEYS;              // Keypad IRQ when all of them are held
+  REG_IE = 0x1000;
+  REG_IF = 0x1000;
+  __asm__ volatile ("swi 0x03" ::: "r0", "r1", "r2", "r3", "memory");     // BIOS Stop
+  REG_IF = 0x1000;
+  REG_KEYCNT_ = keycnt;
+  REG_IE = ie;
+  REG_DISPCNT = dispcnt;
+  REG_IME = ime;
+
+  // The game must not see the wake up keys
+  while (~REG_KEYINPUT & KEYS_ALL)
+    wait_frame();
+  return true;                                   // Back to the game
+}
+
 const menu_action_fn mainacts[] = {
-  action_resume_game,
+  action_guide_menu,
   action_reset_menu,
   action_save_menu,
   action_sstate_menu,
   action_rtc_menu,
   action_cheats_menu,
-  action_guide_menu,
+  action_sleep,
 };
 const menu_action_fn resetacts[] = {
   action_reset_game,
@@ -1518,6 +1571,21 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   // Lazy intialization of the SD card, to avoid blocking the menu
   FATFS fs;
   f_mount(&fs, "0:", 0);   // Does not actually mount stuff nor access the card
+
+  // Play time: the V-blanks counted since the last time go to the file (whole seconds; the
+  // frames left over stay in the counter)
+  {
+    const uint32_t frames = fiq_frames_swap(0);
+    uint32_t secs = frames / 60;
+    fiq_frames_swap(frames - secs * 60);
+    if (secs > 30 * 24 * 3600)
+      secs = 0;            // (not a sane count: the counter was not set)
+    if (guide_file[0]) {
+      set_supercard_mode(MAPPED_SDRAM, true, true);
+      play_secs = playtime_add(playtime_key(guide_file), secs);
+      set_supercard_mode(MAPPED_SDRAM, true, false);
+    }
+  }
 
   uint16_t pk = 0xFFFF;    // Ensure we capture keys completely (avoid bouncing).
   unsigned hold = 0;       // Frames the current direction keys have been held

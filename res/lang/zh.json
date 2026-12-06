@@ -307,5 +307,12 @@
     "MSG_TXM_CHAP": "章节目录",
     "MSG_TXM_MARKS": "书签",
     "MSG_TXM_ADDMARK": "+ 添加书签",
-    "MSG_TXM_NOCHAP": "没有找到章节"
+    "MSG_TXM_NOCHAP": "没有找到章节",
+    "IMENU_MAIN7_SLEEP": "休眠",
+    "IMENU_SLEEP_MSG": "按住 L+R+SELECT 唤醒",
+    "IMENU_PLAYTIME": "已玩 %uh%02um",
+    "MSG_SW_ON": "☑ 开",
+    "MSG_SW_OFF": "☐ 关",
+    "MSG_TOOLS6_REBOOT": "重启",
+    "MSG_Q_REBOOT": "现在重启？没有保存的设置会丢失"
 }

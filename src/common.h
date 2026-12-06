@@ -167,6 +167,7 @@ typedef enum {
 
 // ASM auxiliar routines
 void launch_reset(bool via_bios, bool ewram_overclock);
+void set_fiq_r8(uint32_t value);     // Play time counter of the in-game menu
 void wait_ms(unsigned ms);
 bool running_on_nds();
 bool test_fast_ewram();

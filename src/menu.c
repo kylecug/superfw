@@ -235,6 +235,7 @@ enum {
   #ifdef SUPPORT_NORGAMES
   ToolsFlashClr,
   #endif
+  ToolsReboot,      // (after a change that needs it, like the font size)
   ToolsMAX,
 };
 
@@ -1958,6 +1959,7 @@ static struct {
   int8_t save;       // Save type (-1: unknown)
   uint8_t w, h;
   uint32_t size;
+  uint32_t play;     // Play time (seconds, from the in-game menu)
   unsigned key;
   unsigned since;    // frame_count when the selection changed
 } art;
@@ -2019,21 +2021,27 @@ static void art_draw(volatile uint8_t *frame, unsigned key) {
   if (!art.loaded)
     draw_central_text(art.label, frame, bx + ART_BOX / 2, by + ART_BOX / 2 - 8);
 
-  // Some information about the game below the picture: size, game code, save type
+  // Some information about the game below the picture: size and play time, game code and region,
+  // save type
   if (art.isfile) {
-    char tmp[24];
+    char tmp[24], pt[16];
     int y = by + ART_BOX + 2;
     human_size(tmp, sizeof(tmp), art.size);
-    // Region (from the last letter of the game code) at the right of the size
-    const char *region = art.hascode ? art_region(art.code[3]) : "";
-    const unsigned rw = font_width(region);
-    draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2 - (rw ? rw + 2 : 0));
-    if (rw)
-      draw_rightj_text(region, frame, bx + ART_BOX - 2, y);
+    pt[0] = 0;
+    if (art.play)
+      npf_snprintf(pt, sizeof(pt), "%luh%02lum", (unsigned long)(art.play / 3600), (unsigned long)((art.play / 60) % 60));
+    const unsigned pw = font_width(pt);
+    draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2 - (pw ? pw + 2 : 0));
+    if (pw)
+      draw_rightj_text(pt, frame, bx + ART_BOX - 2, y);
     if (art.hascode) {
+      // Region (from the last letter of the game code) at the right of the code
       y += LIST_ROWH;
-      npf_snprintf(tmp, sizeof(tmp), "ID %s", art.code);
-      draw_text_ovf(tmp, frame, bx + 2, y, ART_BOX - 2);
+      const char *region = art_region(art.code[3]);
+      const unsigned rw = font_width(region);
+      draw_text_ovf(art.code, frame, bx + 2, y, ART_BOX - 2 - (rw ? rw + 2 : 0));
+      if (rw)
+        draw_rightj_text(region, frame, bx + ART_BOX - 2, y);
       y += LIST_ROWH;
       static const uint16_t stype[] = {
         MSG_SAVETYPE_NONE, MSG_SAVETYPE_SRAM, MSG_SAVETYPE_EEPROM,
@@ -2845,16 +2853,6 @@ static void sys_row_text(volatile uint8_t *frame, int y, const char *label, cons
     draw_rightj_ovf(value, frame, xr, y + sys_dy - 2, vw);
 }
 
-// A toggle switch (the knob is on the right when it is on) whose right edge is at xr.
-static void sys_switch(volatile uint8_t *frame, int xr, int y, bool on) {
-  const int w = 20, h = 10, x = xr - w, yy = y + sys_dy + 1;
-  if (on)
-    round_fill(frame, x, yy, w, h, FT_COLOR, false);
-  else
-    round_box(frame, x, x + w, yy, yy + h, FT_COLOR, BG_COLOR);
-  fill_rect(frame, on ? x + w - 8 : x + 2, yy + 2, 6, h - 4, on ? BG_COLOR : FT_COLOR);
-}
-
 // A slider with max notches (value 0..max-1) whose right edge is at xr.
 static void sys_slider(volatile uint8_t *frame, int xr, int y, unsigned val, unsigned max) {
   const int sp = 12, w = (int)(max - 1) * sp + 6, x = xr - w, yy = y + sys_dy;
@@ -2957,8 +2955,9 @@ static void render_sys_settings(volatile uint8_t *frame, unsigned grp) {
       sys_slider(frame, SYS_LEFT + 2 + CW_ROWW - 6, y, anim_speed, animspd_cnt);
     }
     else if (values[i] == msgs[lang_id][MSG_KNOB_ENABLED] || values[i] == msgs[lang_id][MSG_KNOB_DISABLED]) {
-      sys_row_text(frame, y, labels[i], NULL, 30);
-      sys_switch(frame, SYS_LEFT + 2 + CW_ROWW - 6, y, values[i] == msgs[lang_id][MSG_KNOB_ENABLED]);
+      // On/off: a check box and the word (a switch drawing was hard to read)
+      const bool on = values[i] == msgs[lang_id][MSG_KNOB_ENABLED];
+      sys_row_text(frame, y, labels[i], msgs[lang_id][on ? MSG_SW_ON : MSG_SW_OFF], 0);
     }
     else
       sys_row_text(frame, y, labels[i], values[i], 0);
@@ -3045,12 +3044,13 @@ static void render_sys_tools(volatile uint8_t *frame) {
   sys_rows_anim(SysTabTools, smenu.tools.selector, ToolsMAX, &first, &frac);
 
   sys_rows_clip(true);
-  for (unsigned i = 0; i < ToolsMAX; i++)
-    fill_rect(frame, SYS_LEFT + 2, SW_ROW0Y + sys_dy + i * CW_ROWH, CW_ROWW, CW_ROWH - 2, BG_COLOR);
+  for (int k = 0; k <= CW_ROWS && first + k < ToolsMAX; k++)
+    fill_rect(frame, SYS_LEFT + 2, SW_ROW0Y + sys_dy + k * CW_ROWH - frac, CW_ROWW, CW_ROWH - 2, BG_COLOR);
   sys_highlight_draw(frame);
-  for (unsigned i = 0; i < ToolsMAX; i++)
-    sys_row_text(frame, SW_ROW0Y + i * CW_ROWH, msgs[lang_id][MSG_TOOLS0_SDRAM + i], NULL, 0);
+  for (int k = 0; k <= CW_ROWS && first + k < ToolsMAX; k++)
+    sys_row_text(frame, SW_ROW0Y + k * CW_ROWH - frac, msgs[lang_id][MSG_TOOLS0_SDRAM + first + k], NULL, 0);
   sys_rows_clip(false);
+  sys_rows_scrollbar(frame, ToolsMAX);
 
   round_fill(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR, false);
   draw_text_ovf(msgs[lang_id][MSG_HINT_TOOLS], frame, SYS_LEFT + 6, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 12);
@@ -3368,6 +3368,7 @@ static void art_lookup(void) {
   art.loaded = art.isfile = art.hascode = false;
   art.save = -1;
   art.size = 0;
+  art.play = 0;
   art.label[0] = 0;
 
   switch (smenu.menu_tab) {
@@ -3377,6 +3378,8 @@ static void art_lookup(void) {
       return;
     const t_rentry *e = &sdr_state->rentries[sel];
     art.isfile = true;
+    if (!(e->flags & FLAG_RECENT_NOR))
+      art.play = playtime_get(playtime_key(e->fpath));
     #ifdef SUPPORT_NORGAMES
     if (e->flags & FLAG_RECENT_NOR) {      // (a game in the NOR flash, no file to read)
       art_load_fallback("x.gba", false);
@@ -3407,6 +3410,7 @@ static void art_lookup(void) {
     art.size = e->filesize;
     char path[MAX_FN_LEN * 2];
     npf_snprintf(path, sizeof(path), "%s%s", smenu.browser.cpath, e->fname);
+    art.play = playtime_get(playtime_key(path));
     uint8_t ver;
     uint32_t sz;
     if (art_read_header(path, art.code, &ver, &sz)) {
@@ -5316,6 +5320,18 @@ static void keypress_menu_tools(unsigned newkeys) {
       spop.qpop.clear_popup_ok = true;
     }
     #endif
+    else if (smenu.tools.selector == ToolsReboot) {
+      void reboot_callback(bool confirm) {
+        if (confirm)
+          fw_reboot_cb(false);     // Boots the firmware from the flash
+      }
+      spop.qpop.message = msgs[lang_id][MSG_Q_REBOOT];
+      spop.qpop.default_button = msgs[lang_id][MSG_Q_NO];
+      spop.qpop.confirm_button = msgs[lang_id][MSG_Q_YES];
+      spop.qpop.option = 0;
+      spop.qpop.callback = reboot_callback;
+      spop.qpop.clear_popup_ok = true;
+    }
   }
 }
 

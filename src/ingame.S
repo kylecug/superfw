@@ -131,6 +131,19 @@ savestate_pattern:     .fill 256, 1, 0          // File name pattern (NULL termi
 guide_file:            .fill 256, 1, 0          // Text guide: the .txt next to the ROM (NULL terminated)
 
 
+// Play time counter (FIQ r8, see the entry points): returns the V-blanks counted and sets the
+// counter to r0 (the frames left over).
+def_function(fiq_frames_swap):
+  mrs r3, cpsr
+  bic r2, r3, $0x1F
+  orr r2, r2, $0xD1          // FIQ mode, interrupts off
+  msr cpsr_c, r2
+  mov r1, r8
+  mov r8, r0
+  msr cpsr_c, r3
+  mov r0, r1
+  bx lr
+
 // Necessary handlers for the SC driver
 def_function(sc_issdhc):
   ldr r0, drv_issdhc
@@ -200,6 +213,14 @@ ingame_menu_entrypoint_nocheats:
   tst r1, $0x1               // Check for V-Blank interrupt
   ldreq pc, [r0, #-12]       // No V-blank IRQ, resume executing the user's IRQ handler
 
+  // Play time: count the V-blanks in r8 of the FIQ mode (banked, never used: the GBA has no FIQs)
+  mrs r3, cpsr
+  bic r2, r3, $0x1F
+  orr r2, r2, $0x11
+  msr cpsr_c, r2
+  add r8, r8, $1
+  msr cpsr_c, r3
+
   ldr r2, (ingame_menu_hotkey + 2)    // Read mask from constant pool (rotate by 16)
   ldr r1, [r0, #REG_P1]      // It's actually a 16 bit reg really
   cmp r2, r1, lsl #16        // Compare the lowest 16 bits only!
@@ -212,6 +233,14 @@ ingame_menu_entrypoint_cheats:
   ldrb r1, [r0, #REG_IF]     // Just read the LSB byte
   tst r1, $0x1               // Check for V-Blank interrupt
   ldreq pc, [r0, #-12]       // No V-blank IRQ, resume executing the user's IRQ handler
+
+  // Play time: count the V-blanks in r8 of the FIQ mode (banked, never used: the GBA has no FIQs)
+  mrs r3, cpsr
+  bic r2, r3, $0x1F
+  orr r2, r2, $0x11
+  msr cpsr_c, r2
+  add r8, r8, $1
+  msr cpsr_c, r3
 
   // Process cheat code, this is V-Blank!
   push {r5-r6, lr}
