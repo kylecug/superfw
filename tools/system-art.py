@@ -12,7 +12,7 @@
 # Needs Pillow.
 
 import argparse, io, os, struct, sys, time, urllib.parse, urllib.request
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageStat
 
 UA = {"User-Agent": "superfw-cover-fetch/1.0 (open-source firmware tooling)"}
 URL = "https://commons.wikimedia.org/wiki/Special:FilePath/%s?width=%d"
@@ -72,7 +72,11 @@ def remove_white(im):
     out.putalpha(alpha)
     return out
 
-def to_img(im, size=64, colors=63):
+def to555(im):
+    """Snaps the colors to what the GBA shows (5 bits per channel)."""
+    return im.point(lambda v: (v >> 3) * 255 // 31)
+
+def to_img(im, size=72, colors=63):
     bbox = im.getchannel("A").point(lambda v: 255 if v > 16 else 0).getbbox() or (0, 0) + im.size
     im = im.crop(bbox)
     s = (size - 2) / max(im.size)
@@ -80,23 +84,24 @@ def to_img(im, size=64, colors=63):
     im = im.resize((w, h), Image.LANCZOS)
     w &= ~1
     im = im.crop((0, 0, w, h))
-    alpha = im.getchannel("A")
-    rgb = Image.new("RGB", im.size, (128, 128, 128))
-    rgb.paste(im, mask=alpha)
-    q = rgb.quantize(colors=colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.FLOYDSTEINBERG)
+    mask = im.getchannel("A").point(lambda v: 255 if v >= 128 else 0)
+    # Light sharpening (the downscale goes soft); the see-through pixels get the average color of
+    # the object so they do not take palette entries. The palette is picked with k-means among the
+    # GBA's 15 bit colors, without dithering (dither noise looks grainy/jagged on the small screen).
+    rgb = im.convert("RGB").filter(ImageFilter.UnsharpMask(radius=0.6, percent=60, threshold=1))
+    fill = Image.new("RGB", im.size, tuple(int(v) for v in ImageStat.Stat(rgb, mask).mean))
+    fill.paste(rgb, mask=mask)
+    q = to555(fill).quantize(colors=colors, method=Image.Quantize.MAXCOVERAGE, kmeans=4,
+                             dither=Image.Dither.NONE)
     pal = q.getpalette()[: colors * 3]
-    n = len(pal) // 3
-    pix = []
-    for p, a in zip(q.get_flattened_data() if hasattr(q, "get_flattened_data") else q.getdata(),
-                    alpha.get_flattened_data() if hasattr(alpha, "get_flattened_data") else alpha.getdata()):
-        pix.append(p + 1 if a >= 128 else 0)
-    n = min(n, max(pix))
+    pix = bytes(p + 1 if m else 0 for p, m in zip(q.tobytes(), mask.tobytes()))
+    n = min(len(pal) // 3, max(pix))
     out = bytearray(b"SFWA") + struct.pack("<HHHH", w, h, n + 1, 1)     # reserved = 1: index 0 is transparent
     out += struct.pack("<H", 0)
     for i in range(n):
         r, g, b = pal[i * 3: i * 3 + 3]
         out += struct.pack("<H", (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10))
-    return bytes(out + bytes(pix))
+    return bytes(out + pix)
 
 def main():
     ap = argparse.ArgumentParser()

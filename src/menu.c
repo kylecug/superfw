@@ -1641,11 +1641,13 @@ typedef void (*t_row_fn)(volatile uint8_t *frame, int idx, int top, bool sel, bo
 //   /.superfw/art/<1st char>/<2nd char>/<GAMECODE>.img (see tools/cover-convert.py for the format)
 // The picture is loaded a few frames after the cursor stops. While the selected game has one, the
 // list leaves room for it on the right, otherwise the list uses the whole width.
-#define ART_MAX_W      64
-#define ART_MAX_H      64
+#define ART_MAX_W      72
+#define ART_MAX_H      72
+#define ART_MAX_COLORS 64
 #define ART_PAL_BASE   96        // Palette entries used by the picture: 96 .. 96 + 63
-#define ART_BOX        72        // Frame around the picture
-#define ART_PANEL_W    76        // Room that is taken from the list
+#define ART_PAD         2        // Frame outline (the picture touches it, the corners are drawn over)
+#define ART_BOX        (ART_MAX_W + 2 * ART_PAD)        // Frame around the picture
+#define ART_PANEL_W    (ART_BOX + 4)                    // Room that is taken from the list
 
 // Lives in the EWRAM image (IWRAM is full): the linker script puts the .ewram section there.
 static uint8_t art_pix[ART_MAX_W * ART_MAX_H] __attribute__((aligned(4), section(".ewram")));
@@ -1709,10 +1711,11 @@ static void art_draw(volatile uint8_t *frame, unsigned key) {
 
   // The picture of the previous selection stays until the new one is found (never an empty panel)
   if (art.loaded) {
-    const int ox = bx + 4 + (((ART_MAX_W - art.w) / 2) & ~1);
-    const int oy = by + 4 + (ART_MAX_H - art.h) / 2;
+    const int ox = bx + ART_PAD + (((ART_MAX_W - art.w) / 2) & ~1);
+    const int oy = by + ART_PAD + (ART_MAX_H - art.h) / 2;
     for (unsigned r = 0; r < art.h; r++)
       dma_memcpy16(&frame[(oy + r) * SCREEN_WIDTH + ox], &art_pix[r * art.w], art.w / 2);
+    round_box(frame, bx, bx + ART_BOX, by, by + ART_BOX, FG_COLOR, -1);   // Rounded corners over it
   }
   if (!art.resolved || art.key != key)
     return;
@@ -2542,9 +2545,10 @@ static void sys_row_text(volatile uint8_t *frame, int y, const char *label, cons
 // A toggle switch (the knob is on the right when it is on) whose right edge is at xr.
 static void sys_switch(volatile uint8_t *frame, int xr, int y, bool on) {
   const int w = 20, h = 10, x = xr - w, yy = y + sys_dy + 1;
-  fill_rect(frame, x, yy, w, h, FT_COLOR);
-  if (!on)
-    fill_rect(frame, x + 2, yy + 2, w - 4, h - 4, BG_COLOR);
+  if (on)
+    round_fill(frame, x, yy, w, h, FT_COLOR, false);
+  else
+    round_box(frame, x, x + w, yy, yy + h, FT_COLOR, BG_COLOR);
   fill_rect(frame, on ? x + w - 8 : x + 2, yy + 2, 6, h - 4, on ? BG_COLOR : FT_COLOR);
 }
 
@@ -2629,9 +2633,13 @@ static void render_sys_settings(volatile uint8_t *frame, unsigned grp) {
 
   // Backgrounds first (the save button is a bar), then the highlight, then the texts
   sys_rows_clip(true);
-  for (int k = 0; k <= CW_ROWS && first + k < (int)total; k++)
-    fill_rect(frame, SYS_LEFT + 2, SW_ROW0Y + sys_dy + k * CW_ROWH - frac, CW_ROWW, CW_ROWH - 2,
-              kinds[first + k] == 0 ? BG_COLOR : FG_COLOR);
+  for (int k = 0; k <= CW_ROWS && first + k < (int)total; k++) {
+    const int ry = SW_ROW0Y + sys_dy + k * CW_ROWH - frac;
+    if (kinds[first + k] == 0)
+      fill_rect(frame, SYS_LEFT + 2, ry, CW_ROWW, CW_ROWH - 2, BG_COLOR);
+    else
+      round_fill(frame, SYS_LEFT + 2, ry, CW_ROWW, CW_ROWH - 2, FG_COLOR, false);
+  }
   sys_highlight_draw(frame);
 
   for (int k = 0; k <= CW_ROWS && first + k < (int)total; k++) {
@@ -2660,7 +2668,7 @@ static void render_sys_settings(volatile uint8_t *frame, unsigned grp) {
   const char *help = settings_help(tmp, sizeof(tmp));
   if (!help[0])
     help = msgs[lang_id][MSG_SETG_HINT];
-  fill_rect(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR);
+  round_fill(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR, false);
   draw_text_ovf_rotate(help, frame, SYS_LEFT + 6, SW_HELPY + sys_dy,
                        CW_RIGHT - SYS_LEFT - 12, &smenu.anim_state);
 }
@@ -2738,7 +2746,7 @@ static void render_sys_tools(volatile uint8_t *frame) {
     sys_row_text(frame, SW_ROW0Y + i * CW_ROWH, msgs[lang_id][MSG_TOOLS0_SDRAM + i], NULL, 0);
   sys_rows_clip(false);
 
-  fill_rect(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR);
+  round_fill(frame, SYS_LEFT + 2, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 4, 16, FG_COLOR, false);
   draw_text_ovf(msgs[lang_id][MSG_HINT_TOOLS], frame, SYS_LEFT + 6, SW_HELPY + sys_dy, CW_RIGHT - SYS_LEFT - 12);
 }
 
@@ -2976,12 +2984,12 @@ static bool art_load_path(const char *path) {
     return false;
 
   uint32_t hdr[3];
-  uint32_t palbuf[ART_MAX_W / 2];
+  uint32_t palbuf[ART_MAX_COLORS / 2];
   UINT rd = 0;
   bool ok = FR_OK == f_read(&fd, hdr, sizeof(hdr), &rd) && rd == sizeof(hdr) && hdr[0] == 0x41574653;   // "SFWA"
   const unsigned w = hdr[1] & 0xFFFF, h = hdr[1] >> 16, n = hdr[2] & 0xFFFF;
   const bool transp = (hdr[2] >> 16) & 1;     // Palette index 0 is see-through
-  ok = ok && w >= 2 && w <= ART_MAX_W && !(w & 1) && h >= 1 && h <= ART_MAX_H && n >= 1 && n <= ART_MAX_W;
+  ok = ok && w >= 2 && w <= ART_MAX_W && !(w & 1) && h >= 1 && h <= ART_MAX_H && n >= 1 && n <= ART_MAX_COLORS;
   ok = ok && FR_OK == f_read(&fd, palbuf, n * 2, &rd) && rd == n * 2;
   ok = ok && FR_OK == f_read(&fd, art_pix, w * h, &rd) && rd == w * h;
   f_close(&fd);
@@ -2990,8 +2998,12 @@ static bool art_load_path(const char *path) {
 
   for (unsigned i = 0; i < w * h; i++)
     art_pix[i] = (transp && !art_pix[i]) ? BG_COLOR : art_pix[i] + ART_PAL_BASE;
+  // The copy for the fade gets it too: the boot fade-in rewrites the palette from that copy
+  // every frame (the first cover is usually looked up while it still runs).
   for (unsigned i = 0; i < n; i++)
-    MEM_PALETTE[ART_PAL_BASE + i] = ((const uint16_t*)palbuf)[i];
+    MEM_PALETTE[ART_PAL_BASE + i] = fade_buf[ART_PAL_BASE + i] = ((const uint16_t*)palbuf)[i];
+  if (fade_level)
+    fade_apply(fade_level);
   art.w = w;
   art.h = h;
   return true;

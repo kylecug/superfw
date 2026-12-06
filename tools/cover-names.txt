@@ -1,0 +1,18 @@
+# Box art names (as on the libretro thumbnails server) for game codes that its serial database
+# does not know, or where it only has a name in another language. Used by cover-fetch.py before
+# the database. Format: <game code><TAB><box art name, or the URL of a picture>. Several lines for
+# one code are tried in order.
+A3AC	Super Mario Advance 3 - Yoshi's Island (USA)
+ACAE	GT Advance - Championship Racing (USA, Europe)
+ANXE	Ninja Five-O (USA)
+AY6J	Yu-Gi-Oh! Duel Monsters 6 Expert 2 (Japan)
+AYKE	Karnaaj Rally (USA, Europe)
+AZCE	Mega Man Zero (USA, Europe)
+BMTE	Monster Trucks Mayhem (USA)
+BNSE	Need for Speed - Underground (USA, Europe) (En,Fr,De,It)
+BONE	One Piece (USA)
+BSEE	Shrek 2 (USA, Europe)
+BGKJ	Gegege no Kitarou - Kikiippatsu! Youkai Rettou (Japan)
+BPEE	Pokemon - Emerald Version (USA, Europe)
+# Goodboy Galaxy (2023): not on the libretro server; the key art of the developer's press kit
+2GBP	https://www.goodboygalaxy.com/press/images/keyart_en.png

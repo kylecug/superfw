@@ -42,6 +42,7 @@
 extern unsigned has_rtc_support;
 extern unsigned ingame_menu_lang;
 extern uint32_t cheat_base_addr;
+extern void *font_base_addr;                     // Font pack (12px or 10px glyphs)
 extern uint32_t menu_anim_speed;
 extern uint16_t ingame_menu_palette[8];
 extern uint32_t savefile_backups;                // Num of save backups to create
@@ -97,7 +98,18 @@ static struct {
   unsigned opt;
 } popup;
 static unsigned franim = 0;
-static unsigned selbarpos;
+static unsigned selbarpos;      // Y of the text of the selected row (NOSELBAR: no bar)
+
+// Selection bar / list rows, they follow the font pack (12px or 10px glyphs, see font_pack_10px)
+static unsigned row_h = 14;     // Bar height and cheat list row pitch
+static unsigned bar_dy = 1;     // Bar top - text Y
+
+#define BAR_X0          4       // Selection bar horizontal span [BAR_X0, BAR_X1)
+#define BAR_X1        232
+#define LIST_TOP       32       // Top of the first cheat row
+#define DIR_KEYS       (KEY_BUTTUP | KEY_BUTTDOWN | KEY_BUTTLEFT | KEY_BUTTRIGHT)
+#define REPEAT_DELAY   18       // Frames a direction is held before it starts repeating
+#define REPEAT_RATE     4       // Frames between repeats
 
 const uint8_t animspd_lut[] = {
   2,    //  8 pix/second
@@ -523,13 +535,43 @@ bool readfd_mem_snapshot(FIL *fd) {
   return true;
 }
 
-static void draw_hline(uint8_t *fb, unsigned x, unsigned y, unsigned w, uint16_t col) {
-  memory_set16((uint16_t*)&fb[x + y * SCREEN_WIDTH], dup8(col), w / 2);
-  memory_set16((uint16_t*)&fb[x + (y+1) * SCREEN_WIDTH], dup8(col), w / 2);
+// ---- Rounded shapes (same look as the firmware menus) ----
+// Pixels cut from the left and right of the rows of a corner (distance to the top/bottom edge: 0..3).
+static const uint8_t round_inset[4] = { 3, 2, 1, 1 };
+
+// Fills pixels [x0, x1) of a row. VRAM has no byte writes: odd ends are read-modify-write.
+static void hspan(uint8_t *fb, unsigned y, unsigned x0, unsigned x1, uint8_t col) {
+  volatile uint16_t *row = (volatile uint16_t*)&fb[y * SCREEN_WIDTH];
+  if (x1 <= x0)
+    return;
+  if (x0 & 1) {
+    row[x0 >> 1] = (row[x0 >> 1] & 0x00FF) | ((unsigned)col << 8);
+    x0++;
+  }
+  if (x1 & 1) {
+    x1--;
+    row[x1 >> 1] = (row[x1 >> 1] & 0xFF00) | col;
+  }
+  for (; x0 < x1; x0 += 2)
+    row[x0 >> 1] = dup8(col);
 }
-static void draw_vline(uint8_t *fb, unsigned x, unsigned y, unsigned h, uint16_t col) {
-  for (unsigned i = 0; i < h; i++)
-    *(uint16_t*)&fb[x + (y + i) * SCREEN_WIDTH] = dup8(col);
+
+// Rounded box: 2 pixel outline, optional filling (-1: transparent). Right/bottom are exclusive.
+static void round_box(uint8_t *fb, unsigned l, unsigned r, unsigned t, unsigned b, uint8_t outline, int fill) {
+  const unsigned h = b - t;
+  for (unsigned i = 0; i < h; i++) {
+    const unsigned d = i < h - 1 - i ? i : h - 1 - i;
+    const unsigned ins = d < 4 ? round_inset[d] : 0;
+    const unsigned xa = l + ins, xb = r - ins;
+    if (d < 2)
+      hspan(fb, t + i, xa, xb, outline);
+    else {
+      hspan(fb, t + i, xa, xa + 2, outline);
+      hspan(fb, t + i, xb - 2, xb, outline);
+      if (fill >= 0)
+        hspan(fb, t + i, xa + 2, xb - 2, fill);
+    }
+  }
 }
 
 void draw_text(const char *t, uint8_t *fb, unsigned x, unsigned y, unsigned color) {
@@ -583,9 +625,7 @@ void draw_popup(uint8_t *fb) {
   unsigned topy = popup.callback ? SCREEN_HEIGHT / 2 - 24 : SCREEN_HEIGHT / 2 - 16;
   unsigned boty = popup.callback ? SCREEN_HEIGHT / 2 + 24 : SCREEN_HEIGHT / 2 + 16;
 
-  memory_set16((uint16_t*)&fb[SCREEN_WIDTH * topy], dup8(FG_COLOR), SCREEN_WIDTH * (boty - topy) / 2);
-  draw_hline(fb, 0, topy, SCREEN_WIDTH, HI_COLOR);
-  draw_hline(fb, 0, boty - 2, SCREEN_WIDTH, HI_COLOR);
+  round_box(fb, 8, SCREEN_WIDTH - 8, topy, boty, HI_COLOR, FG_COLOR);
 
   draw_text_center(popup.msg, fb, SCREEN_WIDTH/2, topy + 8, HI_COLOR);
   if (popup.callback) {
@@ -662,28 +702,49 @@ void draw_rtc_menu(uint8_t *fb, unsigned framen) {
   draw_text_center(msgs[ingame_menu_lang][IMENU_UPDAT_RTC], fb, SCREEN_WIDTH/2, 130, HI_COLOR);
 }
 
-void draw_cheats_menu(uint8_t *fb, unsigned framen) {
-  unsigned num_cheats = *(uint32_t*)cheat_base_addr;
-  unsigned soff = (copt <= 2 || num_cheats <= 5)  ? 0 :
-                  (copt >= num_cheats - 2)        ? num_cheats - 5 :
-                   copt - 2;
+static unsigned cheat_rows() {
+  return (SCREEN_HEIGHT - LIST_TOP) / row_h;
+}
 
+void draw_cheats_menu(uint8_t *fb, unsigned framen) {
+  const unsigned num_cheats = *(uint32_t*)cheat_base_addr;
+  const unsigned rows = cheat_rows();
+  // Keep the selection around the middle of the list
+  unsigned soff = 0;
+  if (num_cheats > rows) {
+    soff = copt > rows / 2 ? copt - rows / 2 : 0;
+    if (soff > num_cheats - rows)
+      soff = num_cheats - rows;
+  }
+
+  const unsigned ty0 = LIST_TOP - bar_dy;
   unsigned off = 4, numdisp = 0;
-  for (unsigned i = 0; i < num_cheats && numdisp < 5; i++) {
+  for (unsigned i = 0; i < num_cheats && numdisp < rows; i++) {
     t_cheathdr *e = (t_cheathdr*)(((uint8_t*)cheat_base_addr) + off);
     off += sizeof(t_cheathdr) + e->slen * 4 + e->codelen * 8;
 
     if (i >= soff) {
-      draw_text(e->enabled ? "☑" : "☐", fb, 9, 40 + 20 * numdisp, HI_COLOR);
+      const unsigned y = ty0 + row_h * numdisp;
+      draw_text(e->enabled ? "☑" : "☐", fb, 9, y, HI_COLOR);
       if (copt == i)
-        draw_text_ovf_rotate((char*)e->data, fb, 24, 40 + 20 *numdisp, 210, HI_COLOR);
+        draw_text_ovf_rotate((char*)e->data, fb, 24, y, BAR_X1 - 4 - 24, HI_COLOR);
       else
-        draw_text_ovf((char*)e->data, fb, 24, 40 + 20 *numdisp, 210, HI_COLOR);
+        draw_text_ovf((char*)e->data, fb, 24, y, BAR_X1 - 4 - 24, HI_COLOR);
       numdisp++;
     }
   }
 
-  selbarpos = 40 + 20 * (copt - soff);
+  // Scroll bar on the right
+  if (num_cheats > rows) {
+    const unsigned track = rows * row_h - 2;
+    const unsigned th = MAX(track * rows / num_cheats, 6);
+    const unsigned pos = (track - th) * soff / (num_cheats - rows);
+    for (unsigned i = 0; i < track; i++)
+      *(volatile uint16_t*)&fb[236 + (LIST_TOP + i) * SCREEN_WIDTH] =
+        dup8((i >= pos && i < pos + th) ? HI_COLOR : FG_COLOR);
+  }
+
+  selbarpos = ty0 + row_h * (copt - soff);
 }
 
 // Walks over the active cheats, produces a cheat table and updates
@@ -721,10 +782,7 @@ void draw_states_menu(uint8_t *fb, unsigned framen) {
       continue;
 
     unsigned xpoint = SCREEN_WIDTH / 2 + (o * 40) - 8;
-    draw_hline(fb, xpoint - 6, 58, 28, o ? FG_COLOR : HI_COLOR);
-    draw_hline(fb, xpoint - 6, 84, 28, o ? FG_COLOR : HI_COLOR);
-    draw_vline(fb, xpoint - 7, 58, 28, o ? FG_COLOR : HI_COLOR);
-    draw_vline(fb, xpoint +22, 58, 28, o ? FG_COLOR : HI_COLOR);
+    round_box(fb, xpoint - 7, xpoint + 24, 58, 86, o ? FG_COLOR : HI_COLOR, -1);
     unsigned iconn = sln >= 0 ? (memslot_valid[sln] ? MEM_ICON : MEM_ICON_DISABLED) :
                                 (diskslot_valid[-sln - 1] ? DISK_ICON : DISK_ICON_DISABLED);
 
@@ -1114,6 +1172,19 @@ unsigned cheats_cnt() {
   return *(uint32_t*)cheat_base_addr;
 }
 
+// Left/Right: previous/next page of cheats (stops at the ends).
+void cheatkey(uint16_t keyp) {
+  const unsigned n = cheats_cnt(), pg = cheat_rows();
+  if (keyp & KEY_BUTTLEFT) {
+    copt = copt > pg ? copt - pg : 0;
+    franim = 0;
+  }
+  else if (keyp & KEY_BUTTRIGHT) {
+    copt = MIN(copt + pg, n - 1);
+    franim = 0;
+  }
+}
+
 typedef struct {
   const menu_draw_fn draw_fn;          // Draw function
   const menu_action_fn *actions;       // Action callback for A button
@@ -1129,8 +1200,40 @@ const t_menu_def menudata [] = {
   { draw_save_menu,   saveacts,   NULL,   4, NULL,  true },
   { draw_states_menu, statesacts, sstkey, 3, NULL,  true },
   { draw_rtc_menu,    rtcacts,    rtckey, 7, NULL, false },
-  { draw_cheats_menu, cheatsacts, NULL,   0, cheats_cnt,  true },
+  { draw_cheats_menu, cheatsacts, cheatkey, 0, cheats_cnt, true },
 };
+
+// True if the font pack has 10px glyph blocks (the firmware unpacks it when the 10px font is set).
+static bool font_pack_10px() {
+  const uint8_t *hdr = (const uint8_t*)font_base_addr;
+  const uint32_t *blks = (const uint32_t*)&hdr[8];     // 16 bytes each: start, end, flags, offset
+  for (unsigned i = 0; i < hdr[3]; i++)
+    if (blks[i * 4 + 2] & 0x4)                          // FLAG_FW10
+      return true;
+  return false;
+}
+
+// The selection bar is made of 16x16 256-color sprites (blended over the menu): a middle piece
+// and the two ends with rounded corners. Rows below h are transparent (color 0).
+static void setup_selbar_tiles(unsigned h) {
+  for (unsigned s = 0; s < 3; s++) {          // 0: middle, 1: left end, 2: right end
+    volatile uint16_t *t = (volatile uint16_t*)&MEM_VRAM_OBJS[s * 256];
+    for (unsigned y = 0; y < 16; y++) {
+      const unsigned d = y < h - 1 - y ? y : h - 1 - y;
+      const unsigned ins = (s && d < 4) ? round_inset[d] : 0;
+      for (unsigned x = 0; x < 16; x += 2) {
+        uint16_t v = 0;
+        for (unsigned k = 0; k < 2; k++) {
+          const unsigned edge = (s == 2) ? 15 - (x + k) : (x + k);   // Distance to the rounded side
+          if (y < h && edge >= ins)
+            v |= BL_COLOR << (8 * k);
+        }
+        // 1D mapping: four 8x8 tiles (64 bytes each), left to right, top to bottom
+        t[(((y >> 3) * 2 + (x >> 3)) * 64 + (y & 7) * 8 + (x & 7)) / 2] = v;
+      }
+    }
+  }
+}
 
 void setup_video_frame() {
   // Setup video mode
@@ -1161,8 +1264,13 @@ void setup_video_frame() {
 
   // Initialize OAM (to display a selection bar)
   fast_mem_clr_256((uint16_t*)MEM_OAM, 0, 1024);
-  // Fill selector object tile with some solid color.
-  fast_mem_clr_256((uint16_t*)&MEM_VRAM_OBJS[0], dup16(dup8(BL_COLOR)), 256);
+
+  // Font pack with 10px glyphs: shorter rows (same metrics as the firmware file list)
+  if (font_pack_10px()) {
+    row_h = 12;
+    bar_dy = 2;
+  }
+  setup_selbar_tiles(row_h);
 }
 
 void ingame_menu_blocked(uint32_t *use_cheats_hook) {
@@ -1229,6 +1337,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   f_mount(&fs, "0:", 0);   // Does not actually mount stuff nor access the card
 
   uint16_t pk = 0xFFFF;    // Ensure we capture keys completely (avoid bouncing).
+  unsigned hold = 0;       // Frames the current direction keys have been held
   copt = 0;
   submenu = 0;
   state_slot = num_mem_savestates ? 0 : -1;
@@ -1253,6 +1362,15 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     // Process input
     uint16_t k = ~REG_KEYINPUT;
     uint16_t pressed = k & ~pk;
+    // Holding a direction repeats it
+    bool repeated = false;
+    if ((k & DIR_KEYS) && (k & DIR_KEYS) == (pk & DIR_KEYS)) {
+      if (++hold >= REPEAT_DELAY && !((hold - REPEAT_DELAY) % REPEAT_RATE)) {
+        pressed |= k & DIR_KEYS;
+        repeated = true;
+      }
+    } else
+      hold = 0;
     pk = k;
     if (popup.msg) {
       if (pressed & (KEY_BUTTA | KEY_BUTTB)) {
@@ -1265,7 +1383,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
           set_supercard_mode(MAPPED_SDRAM, true, false);
         }
       }
-      else if (pressed & (KEY_BUTTLEFT | KEY_BUTTRIGHT))
+      else if (!repeated && (pressed & (KEY_BUTTLEFT | KEY_BUTTRIGHT)))
         popup.opt ^= 1;
     } else {
       if (submenu != 0 && pressed & KEY_BUTTB) {
@@ -1286,12 +1404,15 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
         unsigned dec_but = menudata[submenu].vertical ? KEY_BUTTUP   : KEY_BUTTLEFT;
         unsigned inc_but = menudata[submenu].vertical ? KEY_BUTTDOWN : KEY_BUTTRIGHT;
         unsigned opcnt = menudata[submenu].opt_count ?: menudata[submenu].optcnt_cb();
+        // Wraps around at the ends, but not while the key is held (repeating)
         if (pressed & dec_but) {
-          copt = (copt + opcnt - 1) % opcnt;
+          if (!repeated || copt > 0)
+            copt = (copt + opcnt - 1) % opcnt;
           franim = 0;
         }
         else if (pressed & inc_but) {
-          copt = (copt + 1) % opcnt;
+          if (!repeated || copt + 1 < opcnt)
+            copt = (copt + 1) % opcnt;
           franim = 0;
         }
         else
@@ -1306,11 +1427,16 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     // Wait for VBlank (with some leeway)
     while ((REG_VCOUNT & ~7) != 160);
     // Update OAM
-    for (unsigned i = 0; i < 16; i++) {
-      MEM_OAM[i*4+0] = selbarpos | 0x2000 | 0x0400;   // Use 256 entries palette + transparency
-      MEM_OAM[i*4+1] = (i*16) | 0x4000;  // Size 16x16
-      MEM_OAM[i*4+2] = 512;    // OBJ numbers start at 512 for Mode 4
+    // Selection bar: left end, 13 middle pieces, right end (overlaps the last middle piece)
+    const unsigned bary = selbarpos == NOSELBAR ? NOSELBAR : ((selbarpos + bar_dy) & 0xFF);
+    for (unsigned i = 0; i < 15; i++) {
+      const unsigned piece = i == 0 ? 1 : i == 14 ? 2 : 0;
+      const unsigned x = i == 14 ? BAR_X1 - 16 : BAR_X0 + i * 16;
+      MEM_OAM[i*4+0] = bary | 0x2000 | 0x0400;   // Use 256 entries palette + transparency
+      MEM_OAM[i*4+1] = x | 0x4000;               // Size 16x16
+      MEM_OAM[i*4+2] = 512 + piece * 8;          // OBJ numbers start at 512 for Mode 4
     }
+    MEM_OAM[15*4+0] = 0x0200;                    // Unused piece: hidden
 
     // Flip frame
     REG_DISPCNT = (REG_DISPCNT & ~0x10) | (framen << 4);
