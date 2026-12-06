@@ -110,8 +110,9 @@ static bool selbar_direct;      // selbarpos is animated already (the cheat list
 static int bar16 = -1, csel16 = -1, cscr16 = -1;
 static unsigned anim_el;        // Frames since the previous menu frame (up to 6)
 
+// (no gliding when the "animations" setting of the firmware is off)
 static void glide_step(int *cur, int tgt) {
-  if (*cur < 0) {
+  if (*cur < 0 || (menu_anim_speed & IGM_NO_ANIM)) {
     *cur = tgt;
     return;
   }
@@ -1719,7 +1720,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
           franim = 0;
         }
         else
-          franim += animspd_lut[menu_anim_speed] << 2;
+          franim += animspd_lut[menu_anim_speed & 0xFF] << 2;
       }
 
       // Process any input if necessary

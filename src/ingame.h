@@ -31,6 +31,8 @@
 
 #ifndef __ASSEMBLER__
 
+#define IGM_NO_ANIM     0x100           // menu_anim_speed flag: the "animations" setting is off
+
 // In-game menu patching structure
 // This is used to load and patch the menu with the required values.
 
@@ -53,7 +55,7 @@ typedef struct {
   uint32_t scratch_space_base;         // Empty scratch space for savestate purposes
   uint32_t scratch_space_size;
   uint32_t menu_has_rtc_support;       // Whether the game is running with RTC patches
-  uint32_t menu_anim_speed;            // Menu animation speed
+  uint32_t menu_anim_speed;            // Menu animation speed (low byte), IGM_NO_ANIM: no gliding bars
   uint16_t menu_palette[8];            // Palette colors for the menu
   uint32_t savefile_backups;           // Backup count
   char savefile_pattern[256];          // File name (without the .sav) pattern

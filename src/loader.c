@@ -147,7 +147,7 @@ void load_ingame_menu(
   igm->menu_hotkey = hotk;                    // Configured hotkey
   igm->menu_lang = lang_id;                   // Use the current lang id
   igm->menu_use_directsave = useds;           // DirectSave in use
-  igm->menu_anim_speed = anim_speed;          // Menu animation speed
+  igm->menu_anim_speed = anim_speed | (ui_anim ? 0 : IGM_NO_ANIM);   // Menu animation speed, animations off
   igm->menu_font_base = base_addr + menu_size;// Base addr where the fonts live
   igm->menu_cheats_base = cheats ? base_addr + menu_size + fontsz : 0;
   igm->scratch_space_base = base_addr + menu_size + fontsz + cheats;
