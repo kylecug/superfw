@@ -4317,18 +4317,29 @@ static void render_txt_menu(volatile uint8_t *frame) {
 // colors become the palette if there are few enough, otherwise a 6x6x6 cube with ordered dithering.
 // The palette entries 20..239 are borrowed while the picture is shown (saved in the SDRAM).
 #define IMG_MAXFILE   (1024 * 1024)
+#define IMG_MAXPIX    (512 * 1024)                                   // Biggest decoded picture (pixels)
 #define IMG_RGB       ((volatile uint16_t*)(TXT_BUF + 0x100000))     // Decoded picture (w1 x h1)
-#define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x120000))     // BGR555 -> palette number + 1
-#define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x140000))      // The 240x160 screen (palette numbers)
-#define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x150000))     // The palette of the menu
+#define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x200000))     // BGR555 -> palette number + 1
+#define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x210000))      // The 240x160 screen (palette numbers)
+#define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x220000))     // The palette of the menu
 #define IMG_PAL0      20
 #define IMG_NPAL      219
 #define IMG_BORDER    239
+#define IMG_PAN       32                                             // Pixels per press when panning
+#define IMG_OVL       150                                            // Frames the info bar stays
 
 static struct {
   char path[MAX_FN_LEN];
   bool shown;                    // The palette is borrowed
-  unsigned len, w1, h1;
+  bool orig;                     // Original size (pan with the D-pad) instead of fit to the screen
+  bool exact;                    // The palette has the colors of the picture
+  bool help;                     // Key hints shown (the info bar stays)
+  uint8_t rot;                   // Quarter turns clockwise
+  unsigned len, w0, h0;          // Size of the file and of the picture in it
+  unsigned sw, sh;               // Decoded size (before turning)
+  unsigned w1, h1;               // Decoded size (turned)
+  unsigned vx, vy;               // Top left of the part on screen (original size)
+  unsigned idx, tot, ovl;        // Place in the folder, frames left of the info bar
   uint16_t pal[IMG_NPAL];
   uint16_t src[256];             // Palette of the file
   uint16_t row16[240];
@@ -4343,6 +4354,38 @@ static inline unsigned i32(unsigned o) { return i16(o) | i16(o + 2) << 16; }
 
 static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
   return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
+}
+
+// The reduction (1, or 2/4/8 for JPEG) of a w x h picture: it fits the screen (turned as it is), or
+// in original size has few enough pixels. 0: too big.
+SIZE_OPT static unsigned img_scale(unsigned w, unsigned h, bool pow2) {
+  const unsigned bw = (img.rot & 1) ? SCREEN_HEIGHT : SCREEN_WIDTH, bh = (img.rot & 1) ? SCREEN_WIDTH : SCREEN_HEIGHT;
+  for (unsigned d = 1; d <= (pow2 ? 8 : 1024); d = pow2 ? d * 2 : d + 1) {
+    const unsigned x = (w + d - 1) / d, y = (h + d - 1) / d;
+    if (img.orig ? x * y <= IMG_MAXPIX : (x <= bw && y <= bh))
+      return d;
+  }
+  return 0;
+}
+
+// Sets the decoded size (sw x sh), the turned one is w1 x h1.
+static void img_size(unsigned sw, unsigned sh) {
+  img.sw = sw;
+  img.sh = sh;
+  img.w1 = (img.rot & 1) ? sh : sw;
+  img.h1 = (img.rot & 1) ? sw : sh;
+}
+
+// A decoded pixel, turned.
+static void img_put(unsigned x, unsigned y, unsigned c) {
+  unsigned nx, ny;
+  switch (img.rot) {
+  case 0:  nx = x; ny = y; break;
+  case 1:  nx = img.sh - 1 - y; ny = x; break;
+  case 2:  nx = img.sw - 1 - x; ny = img.sh - 1 - y; break;
+  default: nx = y; ny = img.sw - 1 - x; break;
+  }
+  IMG_RGB[ny * img.w1 + nx] = c;
 }
 
 // BMP to BGR555 in IMG_RGB. Returns false if it is not supported.
@@ -4373,15 +4416,15 @@ SIZE_OPT static bool img_bmp(void) {
       img.src[i] = img_rgb(ib(o + 2), ib(o + 1), ib(o));
     }
   }
-  unsigned d = (w + 239) / 240;
-  if ((h + 159) / 160 > d)
-    d = (h + 159) / 160;
-  const unsigned w1 = (w + d - 1) / d, h1 = (h + d - 1) / d;
-  img.w1 = w1;
-  img.h1 = h1;
-  for (unsigned y = 0; y < h1; y++) {
+  const unsigned d = img_scale(w, h, false);
+  if (!d)
+    return false;
+  img.w0 = w;
+  img.h0 = h;
+  img_size((w + d - 1) / d, (h + d - 1) / d);
+  for (unsigned y = 0; y < img.sh; y++) {
     const unsigned sy = y * d, row = top ? sy : (unsigned)h - 1 - sy, base = off + row * stride;
-    for (unsigned x = 0; x < w1; x++) {
+    for (unsigned x = 0; x < img.sw; x++) {
       const unsigned sx = x * d;
       unsigned c;
       if (bpp == 24 || bpp == 32) {
@@ -4391,9 +4434,8 @@ SIZE_OPT static bool img_bmp(void) {
         const unsigned bit = sx * bpp, v = ib(base + bit / 8);
         c = img.src[(v >> (8 - bpp - (bit & 7))) & ((1U << bpp) - 1)];
       }
-      img.row16[x] = c;
+      img_put(x, y, c);
     }
-    dma_memcpy16(&IMG_RGB[y * w1], img.row16, w1);
   }
   return true;
 }
@@ -4414,12 +4456,11 @@ static int jd_out(JDEC *jd, void *bm, JRECT *r) {
   const uint16_t *p = bm;
   const unsigned wd = r->right - r->left + 1;
   for (unsigned y = r->top; y <= r->bottom; y++, p += wd) {
-    if (y >= img.h1 || r->left >= img.w1)
+    if (y >= img.sh || r->left >= img.sw)
       continue;
-    const unsigned cnt = MIN(wd, img.w1 - r->left);
+    const unsigned cnt = MIN(wd, img.sw - r->left);
     for (unsigned x = 0; x < cnt; x++)
-      img.row16[x] = (p[x] & 31) | ((p[x] >> 6) & 31) << 5 | (p[x] >> 11) << 10;    // (this build of TJpgDec gives BGR565)
-    dma_memcpy16(&IMG_RGB[y * img.w1 + r->left], img.row16, cnt);
+      img_put(r->left + x, y, (p[x] & 31) | ((p[x] >> 6) & 31) << 5 | (p[x] >> 11) << 10);    // (this build of TJpgDec gives BGR565)
   }
   return 1;
 }
@@ -4430,13 +4471,15 @@ SIZE_OPT static bool img_jpeg(void) {
   img.jpos = 0;
   if (JDR_OK != jd_prepare(&jd, jd_in, img.pool, sizeof(img.pool), NULL))
     return false;
+  const unsigned d = img_scale(jd.width, jd.height, true);
   unsigned s = 0;
-  while (s < 3 && ((jd.width >> s) > 240 || (jd.height >> s) > 160))
+  while ((1U << s) < d)
     s++;
-  img.w1 = jd.width >> s;
-  img.h1 = jd.height >> s;
-  if (!img.w1 || !img.h1 || img.w1 > 240 || img.h1 > 160)
+  if (!d || !(jd.width >> s) || !(jd.height >> s))
     return false;
+  img.w0 = jd.width;
+  img.h0 = jd.height;
+  img_size(jd.width >> s, jd.height >> s);
   return JDR_OK == jd_decomp(&jd, jd_out, s);
 }
 
@@ -4452,39 +4495,51 @@ static unsigned img_dith(unsigned c, unsigned x, unsigned y) {
   return IMG_PAL0 + idx;
 }
 
-// IMG_RGB to the screen and the palette
-SIZE_OPT static void img_build(void) {
-  const unsigned w1 = img.w1, h1 = img.h1;
+// The palette of IMG_RGB: its colors if there are few enough, otherwise the color cube
+SIZE_OPT static void img_pal(void) {
   dma_memset16(IMG_LUT, 0, 32768);
   unsigned n = 0;
-  bool exact = true;
-  for (unsigned i = 0; i < w1 * h1; i++) {
+  img.exact = true;
+  for (unsigned i = 0; i < img.w1 * img.h1; i++) {
     const unsigned c = IMG_RGB[i];
     if (!IMG_LUT[c]) {
       if (n >= IMG_NPAL) {
-        exact = false;
+        img.exact = false;
         break;
       }
       img.pal[n] = c;
       IMG_LUT[c] = ++n;
     }
   }
-  if (!exact)
+  if (!img.exact)
     for (unsigned i = 0; i < 216; i++)
       img.pal[i] = ((i / 36) * 31 + 2) / 5 | ((i / 6 % 6) * 31 + 2) / 5 << 5 | ((i % 6) * 31 + 2) / 5 << 10;
+}
 
-  unsigned k = 240 / w1;
-  if (160 / h1 < k)
-    k = 160 / h1;
-  const unsigned ow = w1 * k, oh = h1 * k, ox = (240 - ow) / 2, oy = (160 - oh) / 2;
-  for (unsigned y = 0; y < 160; y++) {
+// IMG_RGB to the screen: fit (enlarged by a whole factor if it is small) or original size, the
+// part that starts at vx, vy
+SIZE_OPT static void img_blit(void) {
+  const unsigned w1 = img.w1, h1 = img.h1;
+  unsigned k = 1;
+  if (!img.orig) {
+    k = SCREEN_WIDTH / w1;
+    if (SCREEN_HEIGHT / h1 < k)
+      k = SCREEN_HEIGHT / h1;
+  }
+  const unsigned fw = w1 * k, fh = h1 * k, vw = MIN(fw, SCREEN_WIDTH), vh = MIN(fh, SCREEN_HEIGHT);
+  const unsigned ox = (SCREEN_WIDTH - vw) / 2, oy = (SCREEN_HEIGHT - vh) / 2;
+  img.vx = MIN(img.vx, fw - vw);
+  img.vy = MIN(img.vy, fh - vh);
+  const unsigned vx = img.vx, vy = img.vy, x0 = k == 1 ? vx : vx / k;
+  const unsigned span = (k == 1 ? vx + vw - 1 : (vx + vw - 1) / k) - x0 + 1;
+  for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
     memset(img.row8, IMG_BORDER, sizeof(img.row8));
-    if (y >= oy && y < oy + oh) {
-      const unsigned sy = (y - oy) / k;
-      dma_memcpy16(img.row16, (const void*)&IMG_RGB[sy * w1], w1);
-      for (unsigned x = 0; x < ow; x++) {
-        const unsigned c = img.row16[x / k];
-        img.row8[ox + x] = exact ? IMG_PAL0 + IMG_LUT[c] - 1 : img_dith(c, x, y);
+    if (y >= oy && y < oy + vh) {
+      const unsigned sy = k == 1 ? y - oy + vy : (y - oy + vy) / k;
+      dma_memcpy16(img.row16, (const void*)&IMG_RGB[sy * w1 + x0], span);
+      for (unsigned x = 0; x < vw; x++) {
+        const unsigned c = img.row16[(k == 1 ? vx + x : (vx + x) / k) - x0];
+        img.row8[ox + x] = img.exact ? IMG_PAL0 + IMG_LUT[c] - 1 : img_dith(c, x, y);
       }
     }
     dma_memcpy16(&IMG_SCR[y * 240], img.row8, 120);
@@ -4504,11 +4559,60 @@ static void img_palette(bool show) {
   txt_mem(false);
 }
 
+// Place of the picture in the folder listed by the file browser (index, count of pictures). The
+// index of the entry in the browser is the return value, -1 if the folder is not that one.
+static int img_where(void) {
+  const char *name = file_basename(img.path);
+  const unsigned dl = name - img.path;
+  const int cnt = smenu.browser.dispentries;
+  img.idx = img.tot = 0;
+  if (strlen(smenu.browser.cpath) != dl || strncmp(img.path, smenu.browser.cpath, dl))
+    return -1;
+  int cur = -1;
+  for (int i = 0; i < cnt; i++) {
+    const t_centry *e = sdr_state->filefilter[i];
+    const char *ext = find_extension(e->fname);
+    if (!e->isdir && ext && img_ext(ext)) {
+      img.tot++;
+      if (!strcmp(e->fname, name)) {
+        cur = i;
+        img.idx = img.tot;
+      }
+    }
+  }
+  return cur;
+}
+
 static void image_close(void) {
   if (img.shown)
     img_palette(false);
   img.shown = false;
+  // The browser cursor goes to the last picture seen
+  const int cur = img_where();
+  if (cur >= 0) {
+    smenu.browser.selector = cur;
+    smenu.browser.seloff = MAX(0, cur - BROWSER_ROWS / 2);
+  }
   spop.pop_num = POPUP_NONE;
+}
+
+// Decodes the file in SDRAM (turned, fit or original size) and shows it. False: it can not.
+static bool image_decode(void) {
+  txt_mem(true);
+  bool ok = (ib(0) == 0xFF && ib(1) == 0xD8) ? img_jpeg() : img_bmp();
+  if (ok) {
+    img_pal();
+    if (img.orig) {           // (the middle of the picture)
+      img.vx = img.w1 / 2;
+      img.vy = img.h1 / 2;
+      img.vx = img.vx > SCREEN_WIDTH / 2 ? img.vx - SCREEN_WIDTH / 2 : 0;
+      img.vy = img.vy > SCREEN_HEIGHT / 2 ? img.vy - SCREEN_HEIGHT / 2 : 0;
+    } else
+      img.vx = img.vy = 0;
+    img_blit();
+  }
+  txt_mem(false);
+  return ok;
 }
 
 // Loads and shows a picture (the viewer is open already when going to the next one).
@@ -4532,19 +4636,16 @@ static void image_show(const char *fn) {
     f_close(&fd);
     img.len = pos;
   }
-  if (ok) {
-    txt_mem(true);
-    ok = (ib(0) == 0xFF && ib(1) == 0xD8) ? img_jpeg() : img_bmp();
-    if (ok)
-      img_build();
-    txt_mem(false);
-  }
+  strbcpy(img.path, fn, sizeof(img.path));
+  if (ok)
+    ok = image_decode();
   if (!ok) {
     spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
     image_close();
     return;
   }
-  strbcpy(img.path, fn, sizeof(img.path));
+  img_where();
+  img.ovl = IMG_OVL;
   if (!img.shown) {
     txt_mem(true);
     for (unsigned i = 0; i < 256; i++)
@@ -4558,21 +4659,16 @@ static void image_show(const char *fn) {
 }
 
 static void image_open(const char *fn) {
+  img.rot = 0;
+  img.orig = false;
+  img.help = false;
   show_loading();
   image_show(fn);
 }
 
 // The next (dir > 0) or previous picture of the folder that is listed in the file browser
 static void image_nav(int dir) {
-  const char *name = file_basename(img.path);
-  const unsigned dl = name - img.path;
-  const int cnt = smenu.browser.dispentries;
-  if (strlen(smenu.browser.cpath) != dl || strncmp(img.path, smenu.browser.cpath, dl))
-    return;
-  int cur = -1;
-  for (int i = 0; i < cnt && cur < 0; i++)
-    if (!sdr_state->filefilter[i]->isdir && !strcmp(sdr_state->filefilter[i]->fname, name))
-      cur = i;
+  const int cnt = smenu.browser.dispentries, cur = img_where();
   for (int n = 1; cur >= 0 && n < cnt; n++) {
     const t_centry *e = sdr_state->filefilter[(cur + dir * n + cnt * 2) % cnt];
     const char *ext = find_extension(e->fname);
@@ -4580,6 +4676,7 @@ static void image_nav(int dir) {
       char path[MAX_FN_LEN];
       strcpy(path, smenu.browser.cpath);
       strcat(path, e->fname);
+      img.orig = false;
       show_loading();
       image_show(path);
       return;
@@ -4587,17 +4684,90 @@ static void image_nav(int dir) {
   }
 }
 
+// Decodes the picture again (turned, other size) and shows it, or the part of it that is on screen
+static void image_redo(void) {
+  show_loading();
+  if (!image_decode()) {
+    spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
+    image_close();
+    return;
+  }
+  img_palette(true);
+  img.ovl = IMG_OVL;
+  spop.anim = 0;
+}
+
 static void render_image_popup(volatile uint8_t *frame) {
   txt_mem(true);
   dma_memcpy16(frame, (const void*)IMG_SCR, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
   txt_mem(false);
+  if (img.ovl) {
+    img.ovl = img.ovl > anim_frames ? img.ovl - anim_frames : 0;
+    render_busy = true;
+  }
+  if (!img.ovl && !img.help)
+    return;
+
+  // Info bar on top, key hints at the bottom (drawn with the page of the reader at 0 degrees)
+  const uint8_t rot = txt_rot;
+  txt_rot = 0;
+  c_bar = FG_COLOR;
+  c_txt = FT_COLOR;
+  char info[40], name[MAX_FN_LEN];
+  npf_snprintf(info, sizeof(info), "%ux%u  %u/%u", img.w0, img.h0, img.idx, img.tot);
+  strbcpy(name, file_basename(img.path), sizeof(name));
+  const unsigned iw = font_width(info);
+  txt_rect(frame, 0, 0, SCREEN_WIDTH, 16, c_bar);
+  txl_begin(c_bar);
+  txl_put(name, TXT_X, SCREEN_WIDTH - 3 * TXT_X - iw, c_txt);
+  txl_put(info, SCREEN_WIDTH - TXT_X - iw, iw, c_txt);
+  txl_end(frame, 0, 0, SCREEN_WIDTH);
+  if (img.help) {
+    const unsigned fh = lay.footer_h;
+    txt_rect(frame, 0, SCREEN_HEIGHT - fh, SCREEN_WIDTH, fh, c_bar);
+    txl_begin(c_bar);
+    txl_put(msgs[lang_id][img.orig ? MSG_IMG_HINT2 : MSG_IMG_HINT], TXT_X, SCREEN_WIDTH - 2 * TXT_X, c_txt);
+    txl_end(frame, SCREEN_HEIGHT - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, SCREEN_WIDTH);
+  }
+  txt_rot = rot;
 }
 
+// L/R: previous/next picture. A: fit to the screen / original size. SELECT: a quarter turn.
+// START: key hints. D-pad: left/right previous/next picture, in original size it moves around.
 static void keypress_popup_image(unsigned newkeys) {
-  if (newkeys & (KEY_BUTTLEFT | KEY_BUTTL))
-    image_nav(-1);
-  else if (newkeys & (KEY_BUTTRIGHT | KEY_BUTTR))
-    image_nav(1);
+  const unsigned dirs = KEY_BUTTUP | KEY_BUTTDOWN | KEY_BUTTLEFT | KEY_BUTTRIGHT;
+  if (newkeys & KEY_BUTTSTA) {
+    img.help = !img.help;
+    img.ovl = img.help ? 0 : IMG_OVL;
+  }
+  else if (newkeys & KEY_BUTTSEL) {
+    img.rot = (img.rot + 1) & 3;
+    image_redo();
+  }
+  else if (newkeys & KEY_BUTTA) {
+    img.orig = !img.orig;
+    image_redo();
+  }
+  else if (newkeys & (KEY_BUTTL | KEY_BUTTR) || (!img.orig && (newkeys & dirs))) {
+    if (newkeys & (KEY_BUTTLEFT | KEY_BUTTL))
+      image_nav(-1);
+    else if (newkeys & (KEY_BUTTRIGHT | KEY_BUTTR))
+      image_nav(1);
+  }
+  else if (img.orig && (newkeys & dirs)) {
+    const unsigned s = IMG_PAN;
+    if (newkeys & KEY_BUTTLEFT)
+      img.vx = img.vx > s ? img.vx - s : 0;
+    else if (newkeys & KEY_BUTTRIGHT)
+      img.vx += s;
+    if (newkeys & KEY_BUTTUP)
+      img.vy = img.vy > s ? img.vy - s : 0;
+    else if (newkeys & KEY_BUTTDOWN)
+      img.vy += s;
+    txt_mem(true);
+    img_blit();
+    txt_mem(false);
+  }
 }
 
 static void render_text_popup(volatile uint8_t *frame) {

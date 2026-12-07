@@ -243,6 +243,8 @@ en_strings = [
   "MSG_TXT_CONVOK":  "Converted to UTF-8",
   "MSG_TXT_HINT":    "L/R Page  SELECT Turn  START Menu  B Back",
   "MSG_TXM_MHINT":   "A Go  SELECT Delete  B Back",
+  "MSG_IMG_HINT":    "L/R Next  A Zoom  SELECT Turn  B Back",
+  "MSG_IMG_HINT2":   "D-pad Pan  L/R Next  A Fit  SELECT Turn",
   "MSG_TXM_ROT":     "Rotation",
   "MSG_TXM_SPACE":   "Line spacing",
   "MSG_TXM_SP0":     "Compact",
@@ -373,7 +375,7 @@ en_menu_strings = [
   "IMENU_DSC_SLEEP":        "Wake: L+R+SELECT",
   "IMENU_PLAYTIME":         "Played %uh%02um",
   "IMENU_SLEEP_MSG":        "Hold L+R+SELECT to wake up",
-  "IMENU_TXT_NONE":         "No .txt with the ROM name",      # igm-alertmsg
+  "IMENU_TXT_NONE":         "No .txt with the ROM name (or in its folder)",      # igm-alertmsg
   "IMENU_TXT_NOTUTF8":      "Not UTF-8, convert it first",    # igm-alertmsg
 
   "IMENU_GOBACK":           "Go back",

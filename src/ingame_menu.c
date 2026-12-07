@@ -1270,10 +1270,13 @@ static void guide_layout(void) {
 // with the guide open)
 static unsigned guide_saved, guide_moved;
 
+static char guide_txt[256] EWRAM_BUF;                        // The .txt in use
+static bool guide_open(void);
+
 bool action_guide_menu() {
   if (!guide_file[0])
     return false;
-  if (FR_OK != f_open(&guide_fd, guide_file, FA_READ)) {
+  if (!guide_open()) {
     popup.msg = msgs[ingame_menu_lang][IMENU_TXT_NONE];
     return false;
   }
@@ -1293,7 +1296,7 @@ bool action_guide_menu() {
   guide_start = (rd >= 3 && guide_win[0] == 0xEF && guide_win[1] == 0xBB && guide_win[2] == 0xBF) ? 3 : 0;
 
   // Back where it was left (the firmware menu reader shares the positions)
-  unsigned pos = txt_pos_load(guide_file);
+  unsigned pos = txt_pos_load(guide_txt);
   if (pos < guide_start || pos >= guide_src.len)
     pos = guide_start;
   while (pos > guide_start && (guide_getb(pos) & 0xC0) == 0x80)
@@ -1309,7 +1312,7 @@ bool action_guide_menu() {
 
 static void guide_close(void) {
   set_supercard_mode(MAPPED_SDRAM, true, true);
-  txt_pos_save(guide_file, guide_top);
+  txt_pos_save(guide_txt, guide_top);
   guide_saved = guide_top;
   f_close(&guide_fd);
   set_supercard_mode(MAPPED_SDRAM, true, false);
@@ -1327,7 +1330,7 @@ void guidekey(uint16_t keyp) {
     // (called every frame)
     if (guide_top != guide_saved && vframes - guide_moved >= 180) {
       set_supercard_mode(MAPPED_SDRAM, true, true);
-      txt_pos_save(guide_file, guide_top);
+      txt_pos_save(guide_txt, guide_top);
       set_supercard_mode(MAPPED_SDRAM, true, false);
       guide_saved = guide_top;
     }
@@ -1368,7 +1371,7 @@ void draw_guide_menu(uint8_t *fb, unsigned framen) {
   const unsigned span = guide_src.len > guide_start ? guide_src.len - guide_start : 1;
   npf_snprintf(pct, sizeof(pct), "%u%%", txt_percent(guide_top - guide_start, span));
   const unsigned pw = font_width(pct);
-  draw_text_ovf(file_basename(guide_file), fb, GUIDE_X, 0, SCREEN_WIDTH - GUIDE_X - 10 - pw, HI_COLOR);
+  draw_text_ovf(file_basename(guide_txt), fb, GUIDE_X, 0, SCREEN_WIDTH - GUIDE_X - 10 - pw, HI_COLOR);
   draw_text(pct, fb, SCREEN_WIDTH - GUIDE_X - pw, 0, HI_COLOR);
   hspan(fb, 15, 4, SCREEN_WIDTH - 4, FG_COLOR);
 
@@ -1405,6 +1408,16 @@ static uint16_t img_pal[256] EWRAM_BUF;
 static unsigned img_cnt, img_cur;
 static bool img_dup;                    // The other frame buffer has to get a copy of the picture
 static uint8_t *cur_fb;                 // The frame buffer being drawn (the loop sets it)
+
+// The "3/14" box in the top right corner shows for a moment after a picture appears; what is
+// under it is kept to put it back
+#define IMG_OVX      192
+#define IMG_OVW      48
+#define IMG_OVH      16
+#define IMG_OVFRAMES 90
+static uint8_t img_strip[IMG_OVH][IMG_OVW] EWRAM_BUF __attribute__((aligned(4)));
+static unsigned img_ovl, img_restore;   // Frames left of the box, frames left to put the picture back
+static uint8_t img_dark, img_light;     // Darkest and lightest colors of the picture
 
 static inline bool img_dig(char c) { return c >= '0' && c <= '9'; }
 
@@ -1465,7 +1478,7 @@ static bool img_draw(uint8_t *fb) {
       n = 1U << bpp;
     if (FR_OK != f_lseek(&img_fd, 14 + dib) || FR_OK != f_read(&img_fd, img_row, n * 4, &rd) || rd != n * 4)
       return false;
-    unsigned dark = ~0U;
+    unsigned dark = ~0U, bright = 0;
     for (unsigned i = 0; i < n; i++) {
       const unsigned r = img_row[i * 4 + 2], g = img_row[i * 4 + 1], b = img_row[i * 4], lum = r * 3 + g * 5 + b * 2;
       img_pal[i] = img_rgb(r, g, b);
@@ -1473,12 +1486,17 @@ static bool img_draw(uint8_t *fb) {
         dark = lum;
         border = i;
       }
+      if (lum >= bright) {
+        bright = lum;
+        img_light = i;
+      }
     }
   } else {
     for (unsigned i = 0; i < 216; i++)
       img_pal[i] = ((i / 36) * 31 + 2) / 5 | ((i / 6 % 6) * 31 + 2) / 5 << 5 | ((i % 6) * 31 + 2) / 5 << 10;
     img_pal[216] = 0;
     border = 216;
+    img_light = 215;
   }
 
   unsigned d = (w + SCREEN_WIDTH - 1) / SCREEN_WIDTH;
@@ -1524,6 +1542,7 @@ static bool img_draw(uint8_t *fb) {
     }
     memory_copy16((uint16_t*)&fb[y * SCREEN_WIDTH], (const uint16_t*)img_out, SCREEN_WIDTH / 2);
   }
+  img_dark = border;
   for (unsigned i = 0; i < 256; i++)
     if (bpp <= 8 ? i < (1U << bpp) : i <= 216)
       MEM_PALETTE[i] = img_pal[i];
@@ -1538,7 +1557,50 @@ static bool img_show(unsigned idx, uint8_t *fb) {
     ok = img_draw(fb);
     f_close(&img_fd);
   }
+  if (ok) {
+    for (unsigned y = 0; y < IMG_OVH; y++)
+      memory_copy16((uint16_t*)img_strip[y], (const uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX], IMG_OVW / 2);
+    img_ovl = IMG_OVFRAMES;
+    img_restore = 0;
+  }
   return ok;
+}
+
+// Opens the text guide: the .txt next to the ROM, else NAME/NAME.txt, else the first .txt in the
+// folder NAME (the folder of the image guide).
+static bool guide_open(void) {
+  strcpy(guide_txt, guide_file);
+  if (FR_OK == f_open(&guide_fd, guide_txt, FA_READ))
+    return true;
+  char *dot = (char*)find_extension(guide_txt);
+  if (!dot || dot <= guide_txt)
+    return false;
+  dot[-1] = 0;
+  const char *base = guide_txt;
+  for (const char *c = guide_txt; *c; c++)
+    if (*c == '/')
+      base = c + 1;
+  const unsigned len = strlen(guide_txt), bl = strlen(base);
+  if (len + bl + 6 >= sizeof(guide_txt))
+    return false;
+  guide_txt[len] = '/';
+  strcpy(&guide_txt[len + 1], base);
+  strcat(guide_txt, ".txt");
+  if (FR_OK == f_open(&guide_fd, guide_txt, FA_READ))
+    return true;
+  guide_txt[len + 1] = 0;
+  bool found = false;
+  if (FR_OK == f_opendir(&img_dd, guide_txt)) {
+    while (!found && FR_OK == f_readdir(&img_dd, &img_fno) && img_fno.fname[0]) {
+      const char *ext = find_extension(img_fno.fname);
+      if (!(img_fno.fattrib & AM_DIR) && ext && !strcasecmp(ext, "txt") && len + 1 + strlen(img_fno.fname) < sizeof(guide_txt)) {
+        strcpy(&guide_txt[len + 1], img_fno.fname);
+        found = true;
+      }
+    }
+    f_closedir(&img_dd);
+  }
+  return found && FR_OK == f_open(&guide_fd, guide_txt, FA_READ);
 }
 
 bool action_images_menu() {
@@ -1572,8 +1634,11 @@ bool action_images_menu() {
     popup.msg = msgs[ingame_menu_lang][IMENU_IMG_NONE];
     return false;
   }
-  img_cur = 0;
-  if (!img_show(0, cur_fb)) {
+  // Back to the picture seen last
+  img_cur = txt_pos_load(img_dir);
+  if (img_cur >= img_cnt)
+    img_cur = 0;
+  if (!img_show(img_cur, cur_fb)) {
     popup.msg = msgs[ingame_menu_lang][IMENU_IMG_BAD];
     return false;
   }
@@ -1593,8 +1658,12 @@ void imagekey(uint16_t keyp) {
   set_supercard_mode(MAPPED_SDRAM, true, true);
   const bool ok = img_show(n, cur_fb);
   set_supercard_mode(MAPPED_SDRAM, true, false);
-  if (ok)
+  if (ok) {
     img_cur = n;
+    set_supercard_mode(MAPPED_SDRAM, true, true);
+    txt_pos_save(img_dir, n);
+    set_supercard_mode(MAPPED_SDRAM, true, false);
+  }
   // (a picture that fails leaves part of the other one: the displayed frame is copied back)
   if (ok)
     img_dup = true;
@@ -1605,6 +1674,23 @@ void imagekey(uint16_t keyp) {
 
 void draw_image_menu(uint8_t *fb, unsigned framen) {
   selbarpos = NOSELBAR;
+  if (!img_ovl && !img_restore)
+    return;
+  // (both frame buffers get the picture back when the box goes)
+  for (unsigned y = 0; y < IMG_OVH; y++)
+    memory_copy16((uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX], (const uint16_t*)img_strip[y], IMG_OVW / 2);
+  if (!img_ovl) {
+    img_restore--;
+    return;
+  }
+  if (!--img_ovl)
+    img_restore = 2;
+  char tmp[16];
+  npf_snprintf(tmp, sizeof(tmp), "%u/%u", img_cur + 1, img_cnt);
+  for (unsigned y = 0; y < IMG_OVH; y++)
+    for (unsigned x = 0; x < IMG_OVW; x += 2)
+      *(volatile uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX + x] = dup8(img_dark);
+  draw_text(tmp, fb, IMG_OVX + (IMG_OVW - font_width(tmp)) / 2, 0, img_light);
 }
 
 const menu_action_fn imageacts[] = {
