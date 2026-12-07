@@ -677,26 +677,27 @@ void draw_popup(uint8_t *fb) {
   selbarpos = NOSELBAR;   // Disable bar to ensure we do not overdraw
 }
 
-#define MAIN_Y0     34          // Main menu: first row and row pitch (7 entries)
-#define MAIN_DY     17
+#define MAIN_Y0     30          // Main menu: first row and row pitch (8 entries)
+#define MAIN_DY     15
 
 void draw_main_menu(uint8_t *fb, unsigned framen) {
   bool havess = num_mem_savestates || num_dsk_savestates;
   // (no "resume game" entry: B goes back to the game)
   draw_text(msgs[ingame_menu_lang][IMENU_MAIN6_GUIDE],      fb, 24, MAIN_Y0 + MAIN_DY*0, !guide_file[0] ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, MAIN_Y0 + MAIN_DY*1, HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, MAIN_Y0 + MAIN_DY*2, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, MAIN_Y0 + MAIN_DY*3, !havess ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, MAIN_Y0 + MAIN_DY*4, !has_rtc_support ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_Y0 + MAIN_DY*5, !cheat_base_addr ? SH_COLOR : HI_COLOR);
-  draw_text(msgs[ingame_menu_lang][IMENU_MAIN7_SLEEP],      fb, 24, MAIN_Y0 + MAIN_DY*6, HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN8_IMAGES],     fb, 24, MAIN_Y0 + MAIN_DY*1, !guide_file[0] ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN1_RESET],      fb, 24, MAIN_Y0 + MAIN_DY*2, HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN2_FLUSH_SAVE], fb, 24, MAIN_Y0 + MAIN_DY*3, !savefile_pattern[0] ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN3_SSTATE],     fb, 24, MAIN_Y0 + MAIN_DY*4, !havess ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN4_RTC],        fb, 24, MAIN_Y0 + MAIN_DY*5, !has_rtc_support ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN5_CHEATS],     fb, 24, MAIN_Y0 + MAIN_DY*6, !cheat_base_addr ? SH_COLOR : HI_COLOR);
+  draw_text(msgs[ingame_menu_lang][IMENU_MAIN7_SLEEP],      fb, 24, MAIN_Y0 + MAIN_DY*7, HI_COLOR);
 
   // A short description of each entry, dimmed, on the right
-  static const uint8_t lbls[7] = { IMENU_MAIN6_GUIDE, IMENU_MAIN1_RESET, IMENU_MAIN2_FLUSH_SAVE, IMENU_MAIN3_SSTATE,
+  static const uint8_t lbls[8] = { IMENU_MAIN6_GUIDE, IMENU_MAIN8_IMAGES, IMENU_MAIN1_RESET, IMENU_MAIN2_FLUSH_SAVE, IMENU_MAIN3_SSTATE,
                                    IMENU_MAIN4_RTC, IMENU_MAIN5_CHEATS, IMENU_MAIN7_SLEEP };
-  static const uint8_t dscs[7] = { IMENU_DSC_GUIDE, IMENU_DSC_RESET, IMENU_DSC_SAVE, IMENU_DSC_SSTATE,
+  static const uint8_t dscs[8] = { IMENU_DSC_GUIDE, IMENU_DSC_IMAGES, IMENU_DSC_RESET, IMENU_DSC_SAVE, IMENU_DSC_SSTATE,
                                    IMENU_DSC_RTC, IMENU_DSC_CHEATS, IMENU_DSC_SLEEP };
-  for (unsigned i = 0; i < 7; i++) {
+  for (unsigned i = 0; i < 8; i++) {
     const char *d = msgs[ingame_menu_lang][dscs[i]];
     const int room = BAR_X1 - 8 - (24 + font_width(msgs[ingame_menu_lang][lbls[i]]) + 10);
     const int w = MIN((int)font_width(d), room);
@@ -900,7 +901,7 @@ void draw_states_menu(uint8_t *fb, unsigned framen) {
 }
 
 
-enum { MenuMain = 0, MenuReset = 1, MenuSave = 2, MenuSState = 3, MenuRTC = 4, MenuCheats = 5, MenuGuide = 6 };
+enum { MenuMain = 0, MenuReset = 1, MenuSave = 2, MenuSState = 3, MenuRTC = 4, MenuCheats = 5, MenuGuide = 6, MenuImage = 7 };
 typedef void(*menu_draw_fn)(uint8_t *fb, unsigned framen);
 typedef void(*menu_key_fn)(uint16_t keyp);
 typedef bool(*menu_action_fn)();
@@ -1381,6 +1382,235 @@ const menu_action_fn guideacts[] = {
   NULL,
 };
 
+// ---- Image guide ----------------------------------------------------------------------------------
+// The BMP files (8, 4, 1 or 24 bit) in the folder named like the ROM (without extension) next to it,
+// in natural order (2.bmp before 10.bmp). The picture is decoded from the card a row at a time
+// straight into the frame buffers. 8 bit (and 4 / 1 bit) BMPs use their own palette (best: convert
+// them with tools/guides/img2bmp.py); 24 bit ones go through a 6x6x6 color cube with a dither.
+// Pictures that do not fit the screen are shrunk, small ones are enlarged by a whole factor.
+// Left/right (or L/R) show the previous/next one.
+#define IMG_MAXN     64
+#define IMG_NAMELEN  32
+#define IMG_ROW_MAX  2048
+#define IMG_MAXW     640
+static char img_names[IMG_MAXN][IMG_NAMELEN] EWRAM_BUF;
+static char img_dir[256] EWRAM_BUF;
+static char img_path[256 + IMG_NAMELEN] EWRAM_BUF;
+static DIR img_dd EWRAM_BUF;
+static FILINFO img_fno EWRAM_BUF;
+static FIL img_fd EWRAM_BUF;
+static uint8_t img_row[IMG_ROW_MAX] EWRAM_BUF __attribute__((aligned(4)));
+static uint8_t img_out[SCREEN_WIDTH] EWRAM_BUF __attribute__((aligned(4)));
+static uint16_t img_pal[256] EWRAM_BUF;
+static unsigned img_cnt, img_cur;
+static bool img_dup;                    // The other frame buffer has to get a copy of the picture
+static uint8_t *cur_fb;                 // The frame buffer being drawn (the loop sets it)
+
+static inline bool img_dig(char c) { return c >= '0' && c <= '9'; }
+
+// Natural order, case does not matter
+static int img_cmp(const char *a, const char *b) {
+  while (*a && *b) {
+    if (img_dig(*a) && img_dig(*b)) {
+      unsigned x = 0, y = 0;
+      while (img_dig(*a)) x = x * 10 + *a++ - '0';
+      while (img_dig(*b)) y = y * 10 + *b++ - '0';
+      if (x != y)
+        return x < y ? -1 : 1;
+    } else {
+      const int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a, cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
+      if (ca != cb)
+        return ca < cb ? -1 : 1;
+      a++;
+      b++;
+    }
+  }
+  return *a ? 1 : *b ? -1 : 0;
+}
+
+static unsigned img_u(unsigned o, unsigned n) {
+  unsigned v = 0;
+  for (unsigned i = 0; i < n; i++)
+    v |= img_row[o + i] << (8 * i);
+  return v;
+}
+
+static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
+  return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
+}
+
+// Decodes the open BMP into the frame buffer fb, then sets the palette. False if it is not usable.
+static bool img_draw(uint8_t *fb) {
+  static const uint8_t bay[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+  UINT rd = 0;
+  if (FR_OK != f_read(&img_fd, img_row, 54, &rd) || rd != 54 || img_row[0] != 'B' || img_row[1] != 'M')
+    return false;
+  const unsigned off = img_u(10, 4), dib = img_u(14, 4), bpp = img_u(28, 2), comp = img_u(30, 4);
+  int w = (int)img_u(18, 4), h = (int)img_u(22, 4);
+  const bool top = h < 0;
+  if (top)
+    h = -h;
+  if (dib < 40 || w <= 0 || w > IMG_MAXW || h <= 0 || h > 4096 || img_u(26, 2) != 1 ||
+      !(comp == 0 || (comp == 3 && bpp == 32)) || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
+    return false;
+  const unsigned stride = ((w * bpp + 31) / 32) * 4;
+  if (stride > IMG_ROW_MAX)
+    return false;
+
+  // Palette: the file's own, or the color cube (and a black border)
+  unsigned border = 0;
+  if (bpp <= 8) {
+    unsigned n = img_u(46, 4);
+    if (!n || n > (1U << bpp))
+      n = 1U << bpp;
+    if (FR_OK != f_lseek(&img_fd, 14 + dib) || FR_OK != f_read(&img_fd, img_row, n * 4, &rd) || rd != n * 4)
+      return false;
+    unsigned dark = ~0U;
+    for (unsigned i = 0; i < n; i++) {
+      const unsigned r = img_row[i * 4 + 2], g = img_row[i * 4 + 1], b = img_row[i * 4], lum = r * 3 + g * 5 + b * 2;
+      img_pal[i] = img_rgb(r, g, b);
+      if (lum < dark) {
+        dark = lum;
+        border = i;
+      }
+    }
+  } else {
+    for (unsigned i = 0; i < 216; i++)
+      img_pal[i] = ((i / 36) * 31 + 2) / 5 | ((i / 6 % 6) * 31 + 2) / 5 << 5 | ((i % 6) * 31 + 2) / 5 << 10;
+    img_pal[216] = 0;
+    border = 216;
+  }
+
+  unsigned d = (w + SCREEN_WIDTH - 1) / SCREEN_WIDTH;
+  if ((h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT > d)
+    d = (h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT;
+  const unsigned w1 = (w + d - 1) / d, h1 = (h + d - 1) / d;
+  unsigned k = SCREEN_WIDTH / w1;
+  if (SCREEN_HEIGHT / h1 < k)
+    k = SCREEN_HEIGHT / h1;
+  const unsigned ow = w1 * k, oh = h1 * k, ox = (SCREEN_WIDTH - ow) / 2, oy = (SCREEN_HEIGHT - oh) / 2;
+
+  int cached = -1;
+  for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
+    memset(img_out, border, sizeof(img_out));
+    if (y >= oy && y < oy + oh) {
+      const unsigned sy = ((y - oy) / k) * d, row = top ? sy : (unsigned)h - 1 - sy;
+      if ((int)row != cached) {
+        if (FR_OK != f_lseek(&img_fd, off + row * stride) || FR_OK != f_read(&img_fd, img_row, stride, &rd) || rd != stride)
+          return false;
+        cached = row;
+      }
+      unsigned x = ox;
+      for (unsigned sx = 0; sx < w1 * d; sx += d) {
+        for (unsigned j = 0; j < k; j++, x++) {
+          unsigned c;
+          if (bpp == 8)
+            c = img_row[sx];
+          else if (bpp == 4)
+            c = (img_row[sx >> 1] >> ((sx & 1) ? 0 : 4)) & 15;
+          else if (bpp == 1)
+            c = (img_row[sx >> 3] >> (7 - (sx & 7))) & 1;
+          else {
+            const unsigned t = bay[(y & 3) * 4 + (x & 3)], o = sx * (bpp / 8);
+            c = 0;
+            for (unsigned ch = 0; ch < 3; ch++) {
+              unsigned l = (((img_row[o + 2 - ch] * 321) >> 10) + t) >> 4;     // (R first: R*36 + G*6 + B)
+              c = c * 6 + (l > 5 ? 5 : l);
+            }
+          }
+          img_out[x] = c;
+        }
+      }
+    }
+    memory_copy16((uint16_t*)&fb[y * SCREEN_WIDTH], (const uint16_t*)img_out, SCREEN_WIDTH / 2);
+  }
+  for (unsigned i = 0; i < 256; i++)
+    if (bpp <= 8 ? i < (1U << bpp) : i <= 216)
+      MEM_PALETTE[i] = img_pal[i];
+  return true;
+}
+
+static bool img_show(unsigned idx, uint8_t *fb) {
+  strcpy(img_path, img_dir);
+  strcat(img_path, img_names[idx]);
+  bool ok = FR_OK == f_open(&img_fd, img_path, FA_READ);
+  if (ok) {
+    ok = img_draw(fb);
+    f_close(&img_fd);
+  }
+  return ok;
+}
+
+bool action_images_menu() {
+  if (!guide_file[0])
+    return false;
+  // The folder: the path of the .txt guide without the extension
+  strcpy(img_dir, guide_file);
+  char *dot = (char*)find_extension(img_dir);
+  if (dot && dot > img_dir)
+    dot[-1] = 0;
+  strcat(img_dir, "/");
+  img_cnt = 0;
+  if (FR_OK == f_opendir(&img_dd, img_dir)) {
+    while (img_cnt < IMG_MAXN && FR_OK == f_readdir(&img_dd, &img_fno) && img_fno.fname[0]) {
+      const char *ext = find_extension(img_fno.fname);
+      if ((img_fno.fattrib & AM_DIR) || !ext || strcasecmp(ext, "bmp") || strlen(img_fno.fname) >= IMG_NAMELEN)
+        continue;
+      unsigned i = img_cnt++;
+      strcpy(img_names[i], img_fno.fname);
+      // (insertion sort)
+      for (; i > 0 && img_cmp(img_names[i - 1], img_names[i]) > 0; i--) {
+        char tmp[IMG_NAMELEN];
+        strcpy(tmp, img_names[i]);
+        strcpy(img_names[i], img_names[i - 1]);
+        strcpy(img_names[i - 1], tmp);
+      }
+    }
+    f_closedir(&img_dd);
+  }
+  if (!img_cnt) {
+    popup.msg = msgs[ingame_menu_lang][IMENU_IMG_NONE];
+    return false;
+  }
+  img_cur = 0;
+  if (!img_show(0, cur_fb)) {
+    popup.msg = msgs[ingame_menu_lang][IMENU_IMG_BAD];
+    return false;
+  }
+  img_dup = true;
+  submenu = MenuImage;
+  copt = 0;
+  selbarpos = NOSELBAR;
+  return false;
+}
+
+// Left/right (L/R): the previous/next picture
+void imagekey(uint16_t keyp) {
+  const int dir = (keyp & (KEY_BUTTLEFT | KEY_BUTTL)) ? -1 : (keyp & (KEY_BUTTRIGHT | KEY_BUTTR)) ? 1 : 0;
+  if (!dir || img_cnt < 2)
+    return;
+  const unsigned n = (img_cur + img_cnt + dir) % img_cnt;
+  set_supercard_mode(MAPPED_SDRAM, true, true);
+  const bool ok = img_show(n, cur_fb);
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+  if (ok)
+    img_cur = n;
+  // (a picture that fails leaves part of the other one: the displayed frame is copied back)
+  if (ok)
+    img_dup = true;
+  else
+    memory_copy16((uint16_t*)cur_fb, (const uint16_t*)(cur_fb == &MEM_VRAM_U8[0] ? &MEM_VRAM_U8[0xA000] : &MEM_VRAM_U8[0]),
+                  SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+}
+
+void draw_image_menu(uint8_t *fb, unsigned framen) {
+  selbarpos = NOSELBAR;
+}
+
+const menu_action_fn imageacts[] = {
+  NULL,
+};
+
 // Sleep: the screen goes off and the CPU stops (BIOS Stop, the lowest power mode) until L+R+SELECT
 // are held, then the game goes on. The keypad interrupt wakes the CPU up; IME stays off so no
 // interrupt handler runs (the game's ones are not touched). The sound is silent already (the menu
@@ -1426,6 +1656,7 @@ bool action_sleep() {
 
 const menu_action_fn mainacts[] = {
   action_guide_menu,
+  action_images_menu,
   action_reset_menu,
   action_save_menu,
   action_sstate_menu,
@@ -1491,13 +1722,14 @@ typedef struct {
 } t_menu_def;
 
 const t_menu_def menudata [] = {
-  { draw_main_menu,   mainacts,   NULL,   7, NULL,  true },
+  { draw_main_menu,   mainacts,   NULL,   8, NULL,  true },
   { draw_reset_menu,  resetacts,  NULL,   4, NULL,  true },
   { draw_save_menu,   saveacts,   NULL,   4, NULL,  true },
   { draw_states_menu, statesacts, sstkey, 3, NULL,  true },
   { draw_rtc_menu,    rtcacts,    rtckey, 7, NULL, false },
   { draw_cheats_menu, cheatsacts, cheatkey, 0, cheats_cnt, true },
   { draw_guide_menu,  guideacts,  guidekey, 1, NULL,  true },
+  { draw_image_menu,  imageacts,  imagekey, 1, NULL,  true },
 };
 
 // True if the font pack has 10px glyph blocks (the firmware unpacks it when the 10px font is set).
@@ -1532,6 +1764,19 @@ static void setup_selbar_tiles(unsigned h) {
   }
 }
 
+// The menu palette (the image guide borrows all of it)
+static void setup_menu_palette(void) {
+  init_logo_palette(&MEM_PALETTE[1]);
+  MEM_PALETTE[FG_COLOR] = ingame_menu_palette[0];
+  MEM_PALETTE[BG_COLOR] = ingame_menu_palette[1];
+  MEM_PALETTE[HI_COLOR] = ingame_menu_palette[2];
+  MEM_PALETTE[SH_COLOR] = ingame_menu_palette[3];
+  MEM_PALETTE[256 + BL_COLOR] = ingame_menu_palette[4];
+
+  memory_copy16((uint16_t*)&MEM_PALETTE[ICON_PAL], menu_icons_pal, sizeof(menu_icons_pal) >> 1);
+  MEM_PALETTE[ICON_PAL] = MEM_PALETTE[BG_COLOR]; // Transparent color to BG color
+}
+
 void setup_video_frame() {
   // Setup video mode
   REG_DISPCNT = 0x1444;   // Mode 4, BG2 + OBJs
@@ -1548,16 +1793,7 @@ void setup_video_frame() {
   REG_BG2X = 0;
   REG_BG2Y = 0;
 
-  // Setup palettes
-  init_logo_palette(&MEM_PALETTE[1]);
-  MEM_PALETTE[FG_COLOR] = ingame_menu_palette[0];
-  MEM_PALETTE[BG_COLOR] = ingame_menu_palette[1];
-  MEM_PALETTE[HI_COLOR] = ingame_menu_palette[2];
-  MEM_PALETTE[SH_COLOR] = ingame_menu_palette[3];
-  MEM_PALETTE[256 + BL_COLOR] = ingame_menu_palette[4];
-
-  memory_copy16((uint16_t*)&MEM_PALETTE[ICON_PAL], menu_icons_pal, sizeof(menu_icons_pal) >> 1);
-  MEM_PALETTE[ICON_PAL] = MEM_PALETTE[BG_COLOR]; // Transparent color to BG color
+  setup_menu_palette();
 
   // Initialize OAM (to display a selection bar)
   fast_mem_clr_256((uint16_t*)MEM_OAM, 0, 1024);
@@ -1659,11 +1895,20 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     framen ^= 1;
     // Clear the screen & draw logo at the top
     uint8_t *fb = (uint8_t*)&MEM_VRAM_U8[0xA000 * framen];
+    cur_fb = fb;
     vtick();
-    fast_mem_clr_256((uint16_t*)fb, dup16(dup8(BG_COLOR)), SCREEN_WIDTH * SCREEN_HEIGHT);
-    vtick();
-    if (submenu != MenuGuide)
-      render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
+    if (submenu == MenuImage) {
+      // (the picture stays in both frame buffers; a new one is drawn in one and copied to the other)
+      if (img_dup) {
+        memory_copy16((uint16_t*)fb, (const uint16_t*)&MEM_VRAM_U8[0xA000 * (framen ^ 1)], SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+        img_dup = false;
+      }
+    } else {
+      fast_mem_clr_256((uint16_t*)fb, dup16(dup8(BG_COLOR)), SCREEN_WIDTH * SCREEN_HEIGHT);
+      vtick();
+      if (submenu != MenuGuide)
+        render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
+    }
     vtick();
     selbarpos = NOSELBAR;
     selbar_direct = false;
@@ -1719,6 +1964,8 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
           break;            // Back to the game
         if (submenu == MenuGuide)
           guide_close();    // (remembers the reading position)
+        if (submenu == MenuImage)
+          setup_menu_palette();
         submenu = 0;
         copt = 0;
       }

@@ -361,6 +361,10 @@ en_menu_strings = [
   "IMENU_MAIN6_GUIDE":      "Text guide",
   "IMENU_MAIN7_SLEEP":      "Sleep",
   "IMENU_DSC_GUIDE":        "The ROM's .txt",
+  "IMENU_MAIN8_IMAGES":     "Image guide",
+  "IMENU_DSC_IMAGES":       "BMPs in the ROM's folder",
+  "IMENU_IMG_NONE":         "No BMP in the folder named like the ROM",   # igm-alertmsg
+  "IMENU_IMG_BAD":          "Cannot show this BMP",                       # igm-alertmsg
   "IMENU_DSC_RESET":        "Restart or quit",
   "IMENU_DSC_SAVE":         "Write it now",
   "IMENU_DSC_SSTATE":       "Save/load anywhere",
