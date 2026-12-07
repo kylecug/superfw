@@ -1411,13 +1411,18 @@ static uint8_t *cur_fb;                 // The frame buffer being drawn (the loo
 
 // The "3/14" box in the top right corner shows for a moment after a picture appears; what is
 // under it is kept to put it back
-#define IMG_OVX      192
-#define IMG_OVW      48
+#define IMG_OVX      168
+#define IMG_OVW      72
 #define IMG_OVH      16
 #define IMG_OVFRAMES 90
 static uint8_t img_strip[IMG_OVH][IMG_OVW] EWRAM_BUF __attribute__((aligned(4)));
 static unsigned img_ovl, img_restore;   // Frames left of the box, frames left to put the picture back
 static uint8_t img_dark, img_light;     // Darkest and lightest colors of the picture
+// Big 8 bit pictures are shown at original size (the D-pad moves around), A goes back and forth to
+// the whole picture shrunk
+static bool img_orig, img_big;
+static unsigned img_vx, img_vy;         // Top left of the part on screen
+#define IMG_PAN      16
 
 static inline bool img_dig(char c) { return c >= '0' && c <= '9'; }
 
@@ -1453,7 +1458,7 @@ static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
 }
 
 // Decodes the open BMP into the frame buffer fb, then sets the palette. False if it is not usable.
-static bool img_draw(uint8_t *fb) {
+static bool img_draw(uint8_t *fb, bool fresh) {
   static const uint8_t bay[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
   UINT rd = 0;
   if (FR_OK != f_read(&img_fd, img_row, 54, &rd) || rd != 54 || img_row[0] != 'B' || img_row[1] != 'M')
@@ -1463,11 +1468,21 @@ static bool img_draw(uint8_t *fb) {
   const bool top = h < 0;
   if (top)
     h = -h;
-  if (dib < 40 || w <= 0 || w > IMG_MAXW || h <= 0 || h > 4096 || img_u(26, 2) != 1 ||
+  if (dib < 40 || w <= 0 || w > 8192 || h <= 0 || h > 4096 || img_u(26, 2) != 1 ||
       !(comp == 0 || (comp == 3 && bpp == 32)) || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
     return false;
   const unsigned stride = ((w * bpp + 31) / 32) * 4;
-  if (stride > IMG_ROW_MAX)
+  // 8 bit pictures bigger than the screen: original size, where only the part on screen is read
+  img_big = bpp == 8 && (w > SCREEN_WIDTH || h > SCREEN_HEIGHT);
+  if (fresh) {
+    img_orig = img_big;
+    img_vx = w > SCREEN_WIDTH ? (w - SCREEN_WIDTH) / 2 : 0;
+    img_vy = h > SCREEN_HEIGHT ? (h - SCREEN_HEIGHT) / 2 : 0;
+  }
+  if (!img_big)
+    img_orig = false;
+  const bool orig = img_orig;
+  if (!orig && stride > IMG_ROW_MAX)
     return false;
 
   // Palette: the file's own, or the color cube (and a black border)
@@ -1502,19 +1517,28 @@ static bool img_draw(uint8_t *fb) {
   unsigned d = (w + SCREEN_WIDTH - 1) / SCREEN_WIDTH;
   if ((h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT > d)
     d = (h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT;
-  const unsigned w1 = (w + d - 1) / d, h1 = (h + d - 1) / d;
+  if (orig)
+    d = 1;
+  const unsigned w1 = orig ? MIN((unsigned)w, SCREEN_WIDTH) : (w + d - 1) / d;
+  const unsigned h1 = orig ? MIN((unsigned)h, SCREEN_HEIGHT) : (h + d - 1) / d;
   unsigned k = SCREEN_WIDTH / w1;
   if (SCREEN_HEIGHT / h1 < k)
     k = SCREEN_HEIGHT / h1;
+  if (orig) {
+    k = 1;
+    img_vx = MIN(img_vx, (unsigned)w - w1);
+    img_vy = MIN(img_vy, (unsigned)h - h1);
+  }
   const unsigned ow = w1 * k, oh = h1 * k, ox = (SCREEN_WIDTH - ow) / 2, oy = (SCREEN_HEIGHT - oh) / 2;
 
   int cached = -1;
   for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
     memset(img_out, border, sizeof(img_out));
     if (y >= oy && y < oy + oh) {
-      const unsigned sy = ((y - oy) / k) * d, row = top ? sy : (unsigned)h - 1 - sy;
+      const unsigned sy = ((y - oy) / k) * d + (orig ? img_vy : 0), row = top ? sy : (unsigned)h - 1 - sy;
       if ((int)row != cached) {
-        if (FR_OK != f_lseek(&img_fd, off + row * stride) || FR_OK != f_read(&img_fd, img_row, stride, &rd) || rd != stride)
+        const unsigned rlen = orig ? w1 : stride;
+        if (FR_OK != f_lseek(&img_fd, off + row * stride + (orig ? img_vx : 0)) || FR_OK != f_read(&img_fd, img_row, rlen, &rd) || rd != rlen)
           return false;
         cached = row;
       }
@@ -1549,19 +1573,21 @@ static bool img_draw(uint8_t *fb) {
   return true;
 }
 
-static bool img_show(unsigned idx, uint8_t *fb) {
+static bool img_show(unsigned idx, uint8_t *fb, bool fresh) {
   strcpy(img_path, img_dir);
   strcat(img_path, img_names[idx]);
   bool ok = FR_OK == f_open(&img_fd, img_path, FA_READ);
   if (ok) {
-    ok = img_draw(fb);
+    ok = img_draw(fb, fresh);
     f_close(&img_fd);
   }
   if (ok) {
     for (unsigned y = 0; y < IMG_OVH; y++)
       memory_copy16((uint16_t*)img_strip[y], (const uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX], IMG_OVW / 2);
-    img_ovl = IMG_OVFRAMES;
-    img_restore = 0;
+    if (fresh) {
+      img_ovl = IMG_OVFRAMES;
+      img_restore = 0;
+    }
   }
   return ok;
 }
@@ -1638,7 +1664,7 @@ bool action_images_menu() {
   img_cur = txt_pos_load(img_dir);
   if (img_cur >= img_cnt)
     img_cur = 0;
-  if (!img_show(img_cur, cur_fb)) {
+  if (!img_show(img_cur, cur_fb, true)) {
     popup.msg = msgs[ingame_menu_lang][IMENU_IMG_BAD];
     return false;
   }
@@ -1649,27 +1675,53 @@ bool action_images_menu() {
   return false;
 }
 
-// Left/right (L/R): the previous/next picture
-void imagekey(uint16_t keyp) {
-  const int dir = (keyp & (KEY_BUTTLEFT | KEY_BUTTL)) ? -1 : (keyp & (KEY_BUTTRIGHT | KEY_BUTTR)) ? 1 : 0;
-  if (!dir || img_cnt < 2)
-    return;
-  const unsigned n = (img_cur + img_cnt + dir) % img_cnt;
-  set_supercard_mode(MAPPED_SDRAM, true, true);
-  const bool ok = img_show(n, cur_fb);
-  set_supercard_mode(MAPPED_SDRAM, true, false);
-  if (ok) {
-    img_cur = n;
-    set_supercard_mode(MAPPED_SDRAM, true, true);
-    txt_pos_save(img_dir, n);
-    set_supercard_mode(MAPPED_SDRAM, true, false);
-  }
-  // (a picture that fails leaves part of the other one: the displayed frame is copied back)
+// Draws picture n in the frame buffer being drawn (the SD interface is mapped). If it fails the
+// displayed frame is copied back (it leaves part of the other picture).
+static bool img_go(unsigned n, bool fresh) {
+  const bool ok = img_show(n, cur_fb, fresh);
   if (ok)
     img_dup = true;
   else
     memory_copy16((uint16_t*)cur_fb, (const uint16_t*)(cur_fb == &MEM_VRAM_U8[0] ? &MEM_VRAM_U8[0xA000] : &MEM_VRAM_U8[0]),
                   SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+  return ok;
+}
+
+// Left/right (L/R): the previous/next picture. At original size the D-pad moves around instead.
+void imagekey(uint16_t keyp) {
+  if (img_orig && (keyp & DIR_KEYS)) {
+    if (keyp & KEY_BUTTLEFT)
+      img_vx = img_vx > IMG_PAN ? img_vx - IMG_PAN : 0;
+    else if (keyp & KEY_BUTTRIGHT)
+      img_vx += IMG_PAN;
+    if (keyp & KEY_BUTTUP)
+      img_vy = img_vy > IMG_PAN ? img_vy - IMG_PAN : 0;
+    else if (keyp & KEY_BUTTDOWN)
+      img_vy += IMG_PAN;
+    set_supercard_mode(MAPPED_SDRAM, true, true);
+    img_go(img_cur, false);
+    set_supercard_mode(MAPPED_SDRAM, true, false);
+    return;
+  }
+  const int dir = (keyp & (KEY_BUTTLEFT | KEY_BUTTL)) ? -1 : (keyp & (KEY_BUTTRIGHT | KEY_BUTTR)) ? 1 : 0;
+  if (!dir || img_cnt < 2)
+    return;
+  const unsigned n = (img_cur + img_cnt + dir) % img_cnt;
+  set_supercard_mode(MAPPED_SDRAM, true, true);
+  if (img_go(n, true)) {
+    img_cur = n;
+    txt_pos_save(img_dir, n);
+  }
+  set_supercard_mode(MAPPED_SDRAM, true, false);
+}
+
+// A: original size / the whole picture
+static bool action_image_zoom() {
+  if (img_big) {
+    img_orig = !img_orig;
+    img_go(img_cur, false);
+  }
+  return false;
 }
 
 void draw_image_menu(uint8_t *fb, unsigned framen) {
@@ -1686,7 +1738,7 @@ void draw_image_menu(uint8_t *fb, unsigned framen) {
   if (!--img_ovl)
     img_restore = 2;
   char tmp[16];
-  npf_snprintf(tmp, sizeof(tmp), "%u/%u", img_cur + 1, img_cnt);
+  npf_snprintf(tmp, sizeof(tmp), img_big ? (img_orig ? "%u/%u A:Fit" : "%u/%u A:1:1") : "%u/%u", img_cur + 1, img_cnt);
   for (unsigned y = 0; y < IMG_OVH; y++)
     for (unsigned x = 0; x < IMG_OVW; x += 2)
       *(volatile uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX + x] = dup8(img_dark);
@@ -1694,7 +1746,7 @@ void draw_image_menu(uint8_t *fb, unsigned framen) {
 }
 
 const menu_action_fn imageacts[] = {
-  NULL,
+  action_image_zoom,
 };
 
 // Sleep: the screen goes off and the CPU stops (BIOS Stop, the lowest power mode) until L+R+SELECT
