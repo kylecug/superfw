@@ -2,7 +2,7 @@
 VERSION_WORD := 0x00000017
 # Fork name and revision, shown after the upstream version (upstream 0.23 -> "0.23 Long v14"). Display only.
 CUSTOM_NAME := Long
-CUSTOM_VERSION ?= 48
+CUSTOM_VERSION ?= 49
 # Languages built in (English + these): the others cost ~35KB of EWRAM. Use SFW_LANGS= (empty) for all of them.
 SFW_LANGS ?= zh
 export SFW_LANGS

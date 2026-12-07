@@ -1418,9 +1418,9 @@ static uint8_t *cur_fb;                 // The frame buffer being drawn (the loo
 static uint8_t img_strip[IMG_OVH][IMG_OVW] EWRAM_BUF __attribute__((aligned(4)));
 static unsigned img_ovl, img_restore;   // Frames left of the box, frames left to put the picture back
 static uint8_t img_dark, img_light;     // Darkest and lightest colors of the picture
-// Big 8 bit pictures are shown at original size (the D-pad moves around), A goes back and forth to
-// the whole picture shrunk
-static bool img_orig, img_big;
+// Pictures bigger than the screen open at original size, A goes 1:1 -> 2x -> the whole picture (shrunk
+// or enlarged to fit); in the first two the D-pad moves around. Only the part on screen is read.
+static unsigned img_zoom;               // 0: fit, 1: original size, 2: double size
 static unsigned img_vx, img_vy;         // Top left of the part on screen
 #define IMG_PAN      16
 
@@ -1472,18 +1472,14 @@ static bool img_draw(uint8_t *fb, bool fresh) {
       !(comp == 0 || (comp == 3 && bpp == 32)) || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
     return false;
   const unsigned stride = ((w * bpp + 31) / 32) * 4;
-  // 8 bit pictures bigger than the screen: original size, where only the part on screen is read
-  img_big = bpp == 8 && (w > SCREEN_WIDTH || h > SCREEN_HEIGHT);
   if (fresh) {
-    img_orig = img_big;
+    img_zoom = (w > SCREEN_WIDTH || h > SCREEN_HEIGHT) ? 1 : 0;
     img_vx = w > SCREEN_WIDTH ? (w - SCREEN_WIDTH) / 2 : 0;
     img_vy = h > SCREEN_HEIGHT ? (h - SCREEN_HEIGHT) / 2 : 0;
   }
-  if (!img_big)
-    img_orig = false;
-  const bool orig = img_orig;
-  if (!orig && stride > IMG_ROW_MAX)
-    return false;
+  if (!img_zoom && stride > IMG_ROW_MAX)     // (too wide to be read whole)
+    img_zoom = 1;
+  const unsigned zoom = img_zoom;
 
   // Palette: the file's own, or the color cube (and a black border)
   unsigned border = 0;
@@ -1517,17 +1513,21 @@ static bool img_draw(uint8_t *fb, bool fresh) {
   unsigned d = (w + SCREEN_WIDTH - 1) / SCREEN_WIDTH;
   if ((h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT > d)
     d = (h + SCREEN_HEIGHT - 1) / SCREEN_HEIGHT;
-  if (orig)
+  if (zoom)
     d = 1;
-  const unsigned w1 = orig ? MIN((unsigned)w, SCREEN_WIDTH) : (w + d - 1) / d;
-  const unsigned h1 = orig ? MIN((unsigned)h, SCREEN_HEIGHT) : (h + d - 1) / d;
+  // (the part of the picture on screen: w1 x h1 pixels of it, each k x k on screen)
+  const unsigned w1 = zoom ? MIN((unsigned)w, SCREEN_WIDTH / zoom) : (w + d - 1) / d;
+  const unsigned h1 = zoom ? MIN((unsigned)h, SCREEN_HEIGHT / zoom) : (h + d - 1) / d;
   unsigned k = SCREEN_WIDTH / w1;
   if (SCREEN_HEIGHT / h1 < k)
     k = SCREEN_HEIGHT / h1;
-  if (orig) {
-    k = 1;
+  unsigned rb = 0, sb = 0;               // First byte read of a row, pixel of the row buffer where the part starts
+  if (zoom) {
+    k = zoom;
     img_vx = MIN(img_vx, (unsigned)w - w1);
     img_vy = MIN(img_vy, (unsigned)h - h1);
+    rb = img_vx * bpp / 8;
+    sb = img_vx - rb * 8 / bpp;
   }
   const unsigned ow = w1 * k, oh = h1 * k, ox = (SCREEN_WIDTH - ow) / 2, oy = (SCREEN_HEIGHT - oh) / 2;
 
@@ -1535,15 +1535,16 @@ static bool img_draw(uint8_t *fb, bool fresh) {
   for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
     memset(img_out, border, sizeof(img_out));
     if (y >= oy && y < oy + oh) {
-      const unsigned sy = ((y - oy) / k) * d + (orig ? img_vy : 0), row = top ? sy : (unsigned)h - 1 - sy;
+      const unsigned sy = ((y - oy) / k) * d + (zoom ? img_vy : 0), row = top ? sy : (unsigned)h - 1 - sy;
       if ((int)row != cached) {
-        const unsigned rlen = orig ? w1 : stride;
-        if (FR_OK != f_lseek(&img_fd, off + row * stride + (orig ? img_vx : 0)) || FR_OK != f_read(&img_fd, img_row, rlen, &rd) || rd != rlen)
+        const unsigned rlen = zoom ? ((sb + w1) * bpp + 7) / 8 : stride;
+        if (FR_OK != f_lseek(&img_fd, off + row * stride + rb) || FR_OK != f_read(&img_fd, img_row, rlen, &rd) || rd != rlen)
           return false;
         cached = row;
       }
       unsigned x = ox;
-      for (unsigned sx = 0; sx < w1 * d; sx += d) {
+      for (unsigned sx0 = 0; sx0 < w1 * d; sx0 += d) {
+        const unsigned sx = sx0 + sb;
         for (unsigned j = 0; j < k; j++, x++) {
           unsigned c;
           if (bpp == 8)
@@ -1689,15 +1690,16 @@ static bool img_go(unsigned n, bool fresh) {
 
 // Left/right (L/R): the previous/next picture. At original size the D-pad moves around instead.
 void imagekey(uint16_t keyp) {
-  if (img_orig && (keyp & DIR_KEYS)) {
+  if (img_zoom && (keyp & DIR_KEYS)) {
+    const unsigned pan = IMG_PAN / img_zoom;
     if (keyp & KEY_BUTTLEFT)
-      img_vx = img_vx > IMG_PAN ? img_vx - IMG_PAN : 0;
+      img_vx = img_vx > pan ? img_vx - pan : 0;
     else if (keyp & KEY_BUTTRIGHT)
-      img_vx += IMG_PAN;
+      img_vx += pan;
     if (keyp & KEY_BUTTUP)
-      img_vy = img_vy > IMG_PAN ? img_vy - IMG_PAN : 0;
+      img_vy = img_vy > pan ? img_vy - pan : 0;
     else if (keyp & KEY_BUTTDOWN)
-      img_vy += IMG_PAN;
+      img_vy += pan;
     set_supercard_mode(MAPPED_SDRAM, true, true);
     img_go(img_cur, false);
     set_supercard_mode(MAPPED_SDRAM, true, false);
@@ -1717,10 +1719,8 @@ void imagekey(uint16_t keyp) {
 
 // A: original size / the whole picture
 static bool action_image_zoom() {
-  if (img_big) {
-    img_orig = !img_orig;
-    img_go(img_cur, false);
-  }
+  img_zoom = (img_zoom + 1) % 3;
+  img_go(img_cur, false);
   return false;
 }
 
@@ -1738,7 +1738,7 @@ void draw_image_menu(uint8_t *fb, unsigned framen) {
   if (!--img_ovl)
     img_restore = 2;
   char tmp[16];
-  npf_snprintf(tmp, sizeof(tmp), img_big ? (img_orig ? "%u/%u A:Fit" : "%u/%u A:1:1") : "%u/%u", img_cur + 1, img_cnt);
+  npf_snprintf(tmp, sizeof(tmp), img_zoom == 0 ? "%u/%u A:1:1" : img_zoom == 1 ? "%u/%u A:2x" : "%u/%u A:Fit", img_cur + 1, img_cnt);
   for (unsigned y = 0; y < IMG_OVH; y++)
     for (unsigned x = 0; x < IMG_OVW; x += 2)
       *(volatile uint16_t*)&fb[y * SCREEN_WIDTH + IMG_OVX + x] = dup8(img_dark);
