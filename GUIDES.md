@@ -111,6 +111,9 @@ high / medium 对照实验（斯塔菲 2，两边独立查资料）：high 版�
 
 OpenRouter 免费模型对比（同一份洛克人 EXE 1 原文）：16 个免费模型里只有 nvidia/nemotron-3-ultra-550b-a55b:free 翻出了结果，质量不输 Gemini 3.5 flash lite（步骤 70/70、术语一致，甚至更统一），但每块约 150 秒（Gemini 3～5 秒）；ernie-5.5-flash、nemotron-3.5-super-vl、flint 是推理模型，16000 token 全被推理用光输出为空，gemma-4-31b 一直 429。结论：OpenRouter 只当备用。脚本 `tools/guides/ortrans.py`（读仓库根的 Openrouter_API_KEY 文件，已 gitignore）。
 
+宝可梦（2026-12-06 晚，Gemini API 两个 key 各翻一本，各约 10 分钟，没限流）：火红/叶绿（KeyBlade999 FAQ v2.00，11 章 242KB）→ guide-final\宝可梦火红叶绿_新译.txt；红/蓝宝石（dmon2 FAQ v3.62，15 章 205KB，Pokédex/特性/招式等纯数据表没翻）→ guide-final\宝可梦红蓝宝石_新译.txt（guide-final 里原有的 宝可梦红蓝宝石绿宝石.txt 32KB 没动）。**还没放卡**；放卡前要先看卡上这几个 ROM 的 txt 是不是我们自己放的旧版（叶绿/火红的旧版文件在 guide-final 里找不到，要以卡上的为准做备份）。名称用 Gemini 自带的官方中文译名，个别招式译名（如「穴掘」）没核实。
+OpenRouter 免费推理模型没输出不是 TPM 封顶：是 16000 token 预算被推理用光（finish=length），把 reasoning 调 low、max_tokens 提到 32000 后 ernie-5.5-flash、nemotron-3.5-super-vl 都出了结果（慢，每块 57～92 秒）；ortrans.py 已加 --reasoning、--max-tokens 选项。
+
 没做成的：洛克人 EXE 3（找不到完整英文流程：StrategyWiki 只有 43KB 草稿，video-games-museum 的 23963 只是 BOSS FAQ，要走 agy 或给日文/中文来源）。高级战争 1 有 FAQ（video-games-museum 21394，64KB）但旧版已 26KB，提升有限，暂缓。
 
 下一批：恶魔城 晓月圆舞曲/白夜协奏曲、宝可梦系列、其余队列（需要先找到够详细的英文原文）。

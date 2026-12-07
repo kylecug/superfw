@@ -19,6 +19,7 @@ def clean(lines):
     t = textwrap.dedent('\n'.join(out))
     t = re.sub(r'(?m)^ +', lambda m: '', t) if False else t
     t = re.sub(r'\n{3,}', '\n\n', t)
+    t = re.sub(r'(?m)^\s*\+\+[^\n]*\*\*[A-Za-z]+\d+\*\*[^\n]*$', '', t)      # "++ Section I - ... **TAG** ++" banner lines
     t = re.sub(r'\A\s*\d+[A-Z]?\. [^\n]*\n', '', t)     # chapter title line: the caller writes its own titles
     return t.strip() + '\n'
 

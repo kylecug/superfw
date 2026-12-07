@@ -12,7 +12,7 @@ exec(g[g.index('def split'):g.index('def main')], ns)
 split = ns['split']
 key = [l.strip() for l in open(os.path.join(here, '..', '..', 'Openrouter_API_KEY'), encoding='utf-8').read().splitlines() if l.strip()][0]
 a = sys.argv[1:]
-opt = {'--model': '', '--glossary': '', '--chunk': '6000'}
+opt = {'--model': '', '--glossary': '', '--chunk': '6000', '--reasoning': '', '--max-tokens': '16000'}
 for i in range(2, len(a) - 1, 2):
     opt[a[i]] = a[i + 1]
 gl = open(opt['--glossary'], encoding='utf-8').read() if opt['--glossary'] else ''
@@ -20,8 +20,12 @@ sysm = SYSTEM + (("\n术语表（必须照用）：\n" + gl) if gl else '')
 text = open(a[0], encoding='utf-8').read()
 res, tin, tout, t00 = [], 0, 0, time.time()
 for n, c in enumerate(split(text, int(opt['--chunk'])), 1):
-    body = {"model": opt['--model'], "temperature": 0.2, "max_tokens": 16000,
+    body = {"model": opt['--model'], "temperature": 0.2, "max_tokens": int(opt['--max-tokens']),
             "messages": [{"role": "system", "content": sysm}, {"role": "user", "content": "请翻译下面的原文：\n\n" + c}]}
+    if opt['--reasoning'] == 'off':
+        body['reasoning'] = {'enabled': False}
+    elif opt['--reasoning']:
+        body['reasoning'] = {'effort': opt['--reasoning']}
     for tr in range(6):
         req = urllib.request.Request('https://openrouter.ai/api/v1/chat/completions', data=json.dumps(body).encode(),
                                      headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
