@@ -42,6 +42,10 @@ uint32_t txt_path_hash(const char *path);
 uint32_t txt_pos_load(const char *path);
 void txt_pos_save(const char *path, uint32_t off);
 
+// Reader settings, /.superfw/txtcfg.bin (0xFFFFFFFF from load: nothing saved yet).
+uint32_t txt_cfg_load(void);
+void txt_cfg_save(uint32_t v);
+
 // Play time per game, kept in /.superfw/playtime.bin. The key is the ROM path without its extension
 // (the in-game menu knows the path of the .txt guide next to the ROM, same name).
 uint32_t playtime_key(const char *path);

@@ -49,6 +49,8 @@
   以后再打开同一本书的章节列表直接读缓存（文本长度变了就自动重扫）。阅读进度（txtpos.bin）和书签（txtmarks.bin）本来就是按文件保存的，不用重复存。
 - **v42**：① 英文章节识别：Chapter 12 / CHAPTER XII: Title / Part Two / Book 3 / Prologue / Epilogue / Preface / Interlude / Appendix，以及单独一行的罗马数字（IV.）；只认短行，
   "Chapter one was long..."这种正文不会被当成章节；② SELECT 文件菜单的"写入 NOR"只对 .gba / .agb 显示（其他机型的游戏靠 SD 卡上的模拟器运行，写进 NOR 没有用）。
+- **v43**：阅读器设置**断电保存**：方向 / 行距 / 主题 / 全屏 / 自动翻页存到 `/.superfw/txtcfg.bin`，下次开机第一次打开阅读器时读回来（按 B 退出阅读器或停手 3 秒后写入）。
+  为腾出 EWRAM，把章节识别和浏览器刷新的几个函数改成按体积编译。
 - 游戏攻略 txt 的整理进度、来源、待办和工具见 [GUIDES.md](GUIDES.md)（攻略文件本身不在仓库里）。
 
 ## 改动一览

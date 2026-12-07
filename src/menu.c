@@ -1304,6 +1304,25 @@ static uint32_t txt_saved;             // Position written to the SD card last
 #define TXT_SAVE_IDLE   180            // Frames without keys before a new position is saved
 static const int8_t txt_space_px[4] = { -1, 0, 2, 4 };
 static const uint8_t txt_auto_s[5] = { 0, 5, 10, 20, 30 };
+static uint32_t txt_cfg_saved;         // Settings written to the SD card last
+static uint32_t txt_cfg_pack(void) {
+  return txt_rot | txt_space << 2 | txt_theme << 4 | (txt_full ? 1U : 0U) << 8 | txt_auto << 9;
+}
+SIZE_OPT NOINLINE static void txt_cfg_boot(void) {   // Reader settings: read from the SD card once per power on
+  static bool done = false;
+  if (!done) {
+    done = true;
+    const uint32_t c = txt_cfg_load();
+    if (c <= 0xFFFF) {
+      txt_rot = c & 3;
+      txt_space = (c >> 2) & 3;
+      txt_theme = MIN((c >> 4) & 15, TXT_THEMES);
+      txt_full = (c >> 8) & 1;
+      txt_auto = MIN((c >> 9) & 7, 4);
+    }
+    txt_cfg_saved = txt_cfg_pack();
+  }
+}
 // The line buffer lives in unused sprite VRAM (after the icons, before the selector tile at the
 // end): EWRAM and IWRAM are full. VRAM takes 16 bit writes only.
 #define txt_lbuf        ((uint8_t*)(MEM_VRAM_OBJS + 0x2000))
@@ -1514,6 +1533,7 @@ SIZE_OPT static void text_open(const char *fn) {
   insert_recent_flush(fn, FLAG_RECENT_SD);     // (it shows up in the recent tab too)
   // Back where it was left the last time
   unsigned pos = txt_pos_load(fn);
+  txt_cfg_boot();
   txt_mem(true);
   txt.start = (enc == TxtUTF8 && len >= 3 && TXT_BUF[0] == 0xEF && TXT_BUF[1] == 0xBB && TXT_BUF[2] == 0xBF) ? 3 : 0;
   if (pos < txt.start || pos >= len)
@@ -1533,6 +1553,8 @@ SIZE_OPT static void text_open(const char *fn) {
 
 static void text_close(void) {
   txt_pos_save(txt.path, txt.top);
+  if (txt_cfg_pack() != txt_cfg_saved)
+    txt_cfg_save(txt_cfg_saved = txt_cfg_pack());
 }
 
 SIZE_OPT NOINLINE static void browser_open(const char *fn, uint32_t fs) {
@@ -1609,7 +1631,7 @@ SIZE_OPT NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   }
 }
 
-static void browser_reload_sort() {
+SIZE_OPT static void browser_reload_sort() {
   // We take the list of files and sort them using a list of pointers instead of
   // actually copying entries. Faster, less memory and allows us to play with it later.
 
@@ -1643,7 +1665,7 @@ static void browser_reload_filter() {
 // TODO: Implement filtering (.gba/.rom/.bin... etc) using settings
 static void show_loading(void);
 
-static void browser_reload() {
+SIZE_OPT static void browser_reload() {
   smenu.anim_state = 0;
   if (smenu.browser.filecount > 100)
     show_loading();      // Reading a big directory takes a moment
@@ -3558,9 +3580,12 @@ bool menu_background(void) {
   }
   // The reading position is saved a while after the last page turn too (not only when the reader
   // is closed: the console may well be switched off while reading)
-  if (spop.pop_num == POPUP_TEXT && txt.top != txt_saved && frame_count - txt_autot >= TXT_SAVE_IDLE) {
+  if (spop.pop_num == POPUP_TEXT && (txt.top != txt_saved || txt_cfg_pack() != txt_cfg_saved) &&
+      !tmenu.open && frame_count - txt_autot >= TXT_SAVE_IDLE) {
     txt_pos_save(txt.path, txt.top);
     txt_saved = txt.top;
+    if (txt_cfg_pack() != txt_cfg_saved)
+      txt_cfg_save(txt_cfg_saved = txt_cfg_pack());
     return false;
   }
   if (!menu_ready || !ui_art)
@@ -3918,7 +3943,7 @@ static bool hd_space(const uint8_t *s, unsigned n, unsigned *i) {
 }
 
 // Next character (ASCII or three byte UTF-8), 0 at the end.
-static unsigned hd_cp(const uint8_t *s, unsigned n, unsigned *i) {
+SIZE_OPT static unsigned hd_cp(const uint8_t *s, unsigned n, unsigned *i) {
   if (*i >= n)
     return 0;
   if (s[*i] < 0x80)
@@ -3944,7 +3969,7 @@ static bool hd_num(unsigned cp) {
 }
 
 // Length of the word w (lower case) at the start of s, ignoring the case; 0 if it is not there.
-static unsigned hd_word(const uint8_t *s, unsigned n, const char *w) {
+SIZE_OPT static unsigned hd_word(const uint8_t *s, unsigned n, const char *w) {
   unsigned k = 0;
   for (; w[k]; k++)
     if (k >= n || (s[k] | 0x20) != w[k])
@@ -3955,7 +3980,7 @@ static unsigned hd_word(const uint8_t *s, unsigned n, const char *w) {
 // English headings: "Chapter 12", "CHAPTER XII: Title", "Part Two", "Book 3", "Prologue", "Epilogue",
 // and a roman numeral alone ("IV."). Short lines only, and "Chapter" must be followed by a number
 // or a capital ("Chapter one was long" is text).
-static bool hd_english(const uint8_t *s, unsigned n, unsigned total) {
+SIZE_OPT static bool hd_english(const uint8_t *s, unsigned n, unsigned total) {
   static const char *const kw[] = { "chapter", "part", "book" };
   static const char *const solo[] = { "prologue", "epilogue", "preface", "interlude", "appendix" };
   if (total > 60)
@@ -3979,7 +4004,7 @@ static bool hd_english(const uint8_t *s, unsigned n, unsigned total) {
 }
 
 // s: the start of the line (n bytes of it), total: length of the whole line.
-static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
+SIZE_OPT static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
   static const uint16_t ends[] = { 0x7AE0, 0x56DE, 0x8282, 0x5377, 0x96C6, 0x90E8, 0x7BC7,   // 章回节卷集部篇
                                    0x8BDD, 0x5E55, 0x5173 };                                // 话幕关
   unsigned i = 0;
@@ -4027,7 +4052,7 @@ static bool txt_is_heading(const uint8_t *s, unsigned n, unsigned total) {
 
 // True if the two lines start the same way (a table of contents line and its chapter heading:
 // the contents line may have more after the title, page numbers and such).
-static bool txt_same_start(unsigned a, unsigned b) {
+SIZE_OPT static bool txt_same_start(unsigned a, unsigned b) {
   unsigned i = 0;
   while (hd_space((const uint8_t*)&TXT_BUF[a], 12, &i));
   a += i;
@@ -4048,7 +4073,7 @@ static bool txt_same_start(unsigned a, unsigned b) {
 // Headings found one after the other (no text in between) from TXT_CHAP[run]: a few of them are a
 // chapter and its sections, all kept. Many are a table of contents: dropped, unless the last one
 // is the first chapter itself (the contents were followed by the chapter heading right away).
-static void txt_chap_run(int run) {
+SIZE_OPT static void txt_chap_run(int run) {
   if (txt_nchap - run < 5)
     return;
   const unsigned last = TXT_CHAP[txt_nchap - 1];

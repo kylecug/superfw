@@ -190,6 +190,30 @@ void txt_pos_save(const char *path, uint32_t off) {
   f_close(&fd);
 }
 
+#define TXTCFG_FILE      "/.superfw/txtcfg.bin"
+
+// Reader settings (packed by the caller), kept across power off. Returns 0xFFFFFFFF if none.
+uint32_t txt_cfg_load(void) {
+  FIL fd;
+  UINT rd = 0;
+  uint32_t v = 0xFFFFFFFF;
+  if (FR_OK != f_open(&fd, TXTCFG_FILE, FA_READ))
+    return v;
+  if (FR_OK != f_read(&fd, &v, sizeof(v), &rd) || rd != sizeof(v))
+    v = 0xFFFFFFFF;
+  f_close(&fd);
+  return v;
+}
+
+void txt_cfg_save(uint32_t v) {
+  FIL fd;
+  if (FR_OK != f_open(&fd, TXTCFG_FILE, FA_WRITE | FA_CREATE_ALWAYS))
+    return;
+  UINT wr;
+  f_write(&fd, &v, sizeof(v), &wr);
+  f_close(&fd);
+}
+
 #define PLAYTIME_FILE    "/.superfw/playtime.bin"
 #define PLAYTIME_RECS    512
 
