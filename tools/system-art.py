@@ -103,6 +103,23 @@ def to_img(im, size=72, colors=63):
         out += struct.pack("<H", (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10))
     return bytes(out + pix)
 
+def draw_image_icon(size=288):
+    """The "picture" cover (for .bmp / .jpg files), drawn here: no download needed."""
+    S = size
+    im = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    m = S // 12
+    d.rounded_rectangle([m, m + S // 14, S - m, S - m - S // 14], radius=S // 16, fill=(245, 245, 245, 255),
+                        outline=(70, 75, 90, 255), width=S // 24)
+    p = m + S // 14
+    box = [p, p + S // 22, S - p, S - p - S // 22]
+    d.rectangle(box, fill=(120, 190, 245, 255))
+    d.ellipse([S * 0.62, S * 0.26, S * 0.78, S * 0.42], fill=(250, 220, 60, 255))
+    base = box[3]
+    d.polygon([(box[0], base), (S * 0.34, S * 0.40), (S * 0.62, base)], fill=(90, 130, 100, 255))
+    d.polygon([(S * 0.38, base), (S * 0.62, S * 0.50), (box[2], base)], fill=(60, 170, 70, 255))
+    return im
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -112,6 +129,9 @@ def main():
     os.makedirs(os.path.join(a.out, "sys"), exist_ok=True)
     os.makedirs(a.cache, exist_ok=True)
 
+    if not a.only or "img" in a.only.split(","):
+        open(os.path.join(a.out, "sys", "img.img"), "wb").write(to_img(draw_image_icon()))
+        print("  sys/img.img")
     for t, (name, kind) in TYPES.items():
         if a.only and t not in a.only.split(","):
             continue

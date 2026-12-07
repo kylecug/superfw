@@ -1790,6 +1790,9 @@ static unsigned guessicon(const char *path) {
       {"wsc", ICON_SVCART},
       {"pc2", ICON_SVCART},
       {"fw",  ICON_UPDFILE},
+      {"bmp", ICON_IMGFILE},
+      {"jpg", ICON_IMGFILE},
+      {"jpeg", ICON_IMGFILE},
     };
     for (unsigned i = 0; i < sizeof(exticon)/sizeof(exticon[0]); i++)
       if (!strcasecmp(exticon[i].ext, ext))
@@ -3449,6 +3452,7 @@ static void art_load_fallback(const char *fname, bool isdir) {
     {"gba", "gba"}, {"agb", "gba"}, {"gb", "gb"}, {"gbc", "gbc"}, {"nes", "nes"}, {"sms", "sms"},
     {"gg", "gg"}, {"sg", "sg"}, {"sv", "sv"}, {"ngp", "ngp"}, {"ngc", "ngc"}, {"pce", "pce"},
     {"ws", "ws"}, {"wsc", "wsc"}, {"pc2", "ws"}, {"sav", "sav"}, {"fw", "fw"},
+    {"bmp", "img"}, {"jpg", "img"}, {"jpeg", "img"},
   };
   const char *ext = isdir ? NULL : find_extension(fname);
   const char *sys = isdir ? "dir" : "file";

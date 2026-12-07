@@ -60,6 +60,8 @@
   `/GBA/Game.gba` → `/GBA/Game/1.bmp, 2.bmp ...`，按自然顺序排序（2 排在 10 前面），最多 64 张。左 / 右（或 L / R）上一张 / 下一张，B 返回。
   只支持 BMP（8 / 4 / 1 位用自带调色板，最清晰；24 位走 6x6x6 色立方 + 抖动）。边读边解码，几乎不占内存。
   PC 转换脚本 `tools/guides/img2bmp.py <图片或文件夹> <输出文件夹>`：png/jpg/gif 等转成 ≤240x160 的 8 位最优调色板 BMP。
+- **v46**：图片文件（.bmp / .jpg / .jpeg）在浏览器里有了**文件图标**（小相框）和**封面**（大相框图，放在 `/.superfw/art/sys/img.img`，
+  由 `tools/system-art.py <sd>/.superfw/art --only img` 本地画出，不用联网）。
 - 游戏攻略 txt 的整理进度、来源、待办和工具见 [GUIDES.md](GUIDES.md)（攻略文件本身不在仓库里）。
 
 ## 改动一览
