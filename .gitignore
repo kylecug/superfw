@@ -10,3 +10,6 @@ src/autogen/*
 *.i
 res/gbk2uni.bin
 *.head
+
+# API keys (never commit)
+Gemini_API_KEY
