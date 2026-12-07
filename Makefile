@@ -2,7 +2,10 @@
 VERSION_WORD := 0x00000017
 # Fork name and revision, shown after the upstream version (upstream 0.23 -> "0.23 Long v14"). Display only.
 CUSTOM_NAME := Long
-CUSTOM_VERSION := 43
+CUSTOM_VERSION := 44
+# Languages built in (English + these): the others cost ~35KB of EWRAM. Use SFW_LANGS= (empty) for all of them.
+SFW_LANGS ?= zh
+export SFW_LANGS
 VERSION_SLUG_WORD := $(shell git rev-parse --short=8 HEAD || echo FFFFFFFF)
 
 PREFIX		:= arm-none-eabi-
@@ -149,6 +152,7 @@ INFILES=src/gba_ewram_crt0.S \
         src/patches.S \
         src/menu.c \
         src/txtview.c \
+        src/tjpgd/tjpgd.c \
         src/recent.c \
         src/cheats.c \
         src/flash.c \

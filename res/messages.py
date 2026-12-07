@@ -21,6 +21,12 @@ OTHER_LANGS = [
   "ms",
 ]
 
+# Fork: SFW_LANGS (space separated, set by the Makefile) limits the languages that are built in, to
+# save EWRAM. English is always there. Empty or unset: every language.
+import os as _os
+if _os.environ.get("SFW_LANGS"):
+  OTHER_LANGS = [l for l in OTHER_LANGS if l in _os.environ["SFW_LANGS"].split()]
+
 en_strings = [
   (None, {
   "MSG_LANG_NAME": "English",

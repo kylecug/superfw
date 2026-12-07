@@ -28,6 +28,7 @@
 #include "utf_util.h"
 #include "fonts/font_render.h"
 #include "txtview.h"
+#include "tjpgd/tjpgd.h"
 #include "nanoprintf.h"
 #include "messages.h"
 #include "save.h"
@@ -78,6 +79,7 @@ enum {
   POPUP_GBA_NORLOAD,           // Launch a NOR game
 #endif
   POPUP_TEXT,                  // Text reader (.txt files)
+  POPUP_IMAGE,                 // Image viewer (.bmp files)
   POPUP_SYSTEM,                // START window: settings groups, tools and info (tabs, L/R switch)
 };
 
@@ -1557,6 +1559,11 @@ static void text_close(void) {
     txt_cfg_save(txt_cfg_saved = txt_cfg_pack());
 }
 
+static void image_open(const char *fn);
+static bool img_ext(const char *ext) {
+  return !strcasecmp(ext, "bmp") || !strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg");
+}
+
 SIZE_OPT NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   const char *ext = find_extension(fn);
   if (ext && !strcasecmp(ext, "gba"))
@@ -1569,6 +1576,8 @@ SIZE_OPT NOINLINE static void browser_open(const char *fn, uint32_t fs) {
   }
   else if (ext && !strcasecmp(ext, "txt"))
     text_open(fn);
+  else if (ext && img_ext(ext))
+    image_open(fn);
   else if (ext && !strcasecmp(ext, "fw")) {
     // Ask what to do with it: chain load (default button) or flash.
     strbcpy(fwchoice_fn, fn, sizeof(fwchoice_fn));
@@ -4297,6 +4306,296 @@ static void render_txt_menu(volatile uint8_t *frame) {
   txc1 = 1000;
 }
 
+// ---- Image viewer ------------------------------------------------------------------------------
+// Shows a picture: .bmp (1, 4, 8, 24 and 32 bit) or baseline .jpg (TJpgDec, progressive is not
+// supported). Bigger ones are shrunk, small ones are enlarged by a whole factor. It works in the SDRAM (high 16MB, SD interface unmapped,
+// 16 bit writes only): the file is copied there, decoded to BGR555, then to the 8 bit screen. The
+// colors become the palette if there are few enough, otherwise a 6x6x6 cube with ordered dithering.
+// The palette entries 20..239 are borrowed while the picture is shown (saved in the SDRAM).
+#define IMG_MAXFILE   (1024 * 1024)
+#define IMG_RGB       ((volatile uint16_t*)(TXT_BUF + 0x100000))     // Decoded picture (w1 x h1)
+#define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x120000))     // BGR555 -> palette number + 1
+#define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x140000))      // The 240x160 screen (palette numbers)
+#define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x150000))     // The palette of the menu
+#define IMG_PAL0      20
+#define IMG_NPAL      219
+#define IMG_BORDER    239
+
+static struct {
+  char path[MAX_FN_LEN];
+  bool shown;                    // The palette is borrowed
+  unsigned len, w1, h1;
+  uint16_t pal[IMG_NPAL];
+  uint16_t src[256];             // Palette of the file
+  uint16_t row16[240];
+  uint8_t row8[240];
+  unsigned jpos;
+  uint8_t pool[9000] __attribute__((aligned(4)));     // TJpgDec work area
+} img __attribute__((aligned(4), section(".ewram")));
+
+static inline unsigned ib(unsigned o) { return TXT_BUF[o]; }
+static inline unsigned i16(unsigned o) { return ib(o) | ib(o + 1) << 8; }
+static inline unsigned i32(unsigned o) { return i16(o) | i16(o + 2) << 16; }
+
+static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
+  return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
+}
+
+// BMP to BGR555 in IMG_RGB. Returns false if it is not supported.
+SIZE_OPT static bool img_bmp(void) {
+  const unsigned len = img.len;
+  if (len < 54 || ib(0) != 'B' || ib(1) != 'M')
+    return false;
+  const unsigned off = i32(10), dib = i32(14), bpp = i16(28), comp = i32(30);
+  int w = (int)i32(18), h = (int)i32(22);
+  const bool top = h < 0;
+  if (top)
+    h = -h;
+  if (dib < 40 || w <= 0 || h <= 0 || w > 8192 || h > 8192 || i16(26) != 1 ||
+      !(comp == 0 || (comp == 3 && bpp == 32)) ||
+      !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
+    return false;
+  const unsigned stride = ((w * bpp + 31) / 32) * 4;
+  if (off >= len || off + (unsigned long long)stride * h > len)
+    return false;
+  if (bpp <= 8) {
+    unsigned n = i32(46);
+    if (!n || n > (1U << bpp))
+      n = 1U << bpp;
+    for (unsigned i = 0; i < n; i++) {
+      const unsigned o = 14 + dib + i * 4;
+      if (o + 3 >= len)
+        return false;
+      img.src[i] = img_rgb(ib(o + 2), ib(o + 1), ib(o));
+    }
+  }
+  unsigned d = (w + 239) / 240;
+  if ((h + 159) / 160 > d)
+    d = (h + 159) / 160;
+  const unsigned w1 = (w + d - 1) / d, h1 = (h + d - 1) / d;
+  img.w1 = w1;
+  img.h1 = h1;
+  for (unsigned y = 0; y < h1; y++) {
+    const unsigned sy = y * d, row = top ? sy : (unsigned)h - 1 - sy, base = off + row * stride;
+    for (unsigned x = 0; x < w1; x++) {
+      const unsigned sx = x * d;
+      unsigned c;
+      if (bpp == 24 || bpp == 32) {
+        const unsigned o = base + sx * (bpp / 8);
+        c = img_rgb(ib(o + 2), ib(o + 1), ib(o));
+      } else {
+        const unsigned bit = sx * bpp, v = ib(base + bit / 8);
+        c = img.src[(v >> (8 - bpp - (bit & 7))) & ((1U << bpp) - 1)];
+      }
+      img.row16[x] = c;
+    }
+    dma_memcpy16(&IMG_RGB[y * w1], img.row16, w1);
+  }
+  return true;
+}
+
+static size_t jd_in(JDEC *jd, uint8_t *buf, size_t n) {
+  (void)jd;
+  if (n > img.len - img.jpos)
+    n = img.len - img.jpos;
+  if (buf)
+    for (unsigned i = 0; i < n; i++)
+      buf[i] = ib(img.jpos + i);
+  img.jpos += n;
+  return n;
+}
+
+static int jd_out(JDEC *jd, void *bm, JRECT *r) {
+  (void)jd;
+  const uint16_t *p = bm;
+  const unsigned wd = r->right - r->left + 1;
+  for (unsigned y = r->top; y <= r->bottom; y++, p += wd) {
+    if (y >= img.h1 || r->left >= img.w1)
+      continue;
+    const unsigned cnt = MIN(wd, img.w1 - r->left);
+    for (unsigned x = 0; x < cnt; x++)
+      img.row16[x] = (p[x] & 31) | ((p[x] >> 6) & 31) << 5 | (p[x] >> 11) << 10;    // (this build of TJpgDec gives BGR565)
+    dma_memcpy16(&IMG_RGB[y * img.w1 + r->left], img.row16, cnt);
+  }
+  return 1;
+}
+
+// JPEG to BGR555 in IMG_RGB (shrunk by 2, 4 or 8 while decoding if it is too big)
+SIZE_OPT static bool img_jpeg(void) {
+  JDEC jd;
+  img.jpos = 0;
+  if (JDR_OK != jd_prepare(&jd, jd_in, img.pool, sizeof(img.pool), NULL))
+    return false;
+  unsigned s = 0;
+  while (s < 3 && ((jd.width >> s) > 240 || (jd.height >> s) > 160))
+    s++;
+  img.w1 = jd.width >> s;
+  img.h1 = jd.height >> s;
+  if (!img.w1 || !img.h1 || img.w1 > 240 || img.h1 > 160)
+    return false;
+  return JDR_OK == jd_decomp(&jd, jd_out, s);
+}
+
+// 6x6x6 cube with an ordered dither (the position decides which way a color is rounded)
+static unsigned img_dith(unsigned c, unsigned x, unsigned y) {
+  static const uint8_t bay[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+  const unsigned t = bay[(y & 3) * 4 + (x & 3)];
+  unsigned idx = 0;
+  for (unsigned ch = 0; ch < 3; ch++) {
+    unsigned l = ((((c >> (5 * ch)) & 31) * 165 >> 6) + t) >> 4;
+    idx = idx * 6 + (l > 5 ? 5 : l);
+  }
+  return IMG_PAL0 + idx;
+}
+
+// IMG_RGB to the screen and the palette
+SIZE_OPT static void img_build(void) {
+  const unsigned w1 = img.w1, h1 = img.h1;
+  dma_memset16(IMG_LUT, 0, 32768);
+  unsigned n = 0;
+  bool exact = true;
+  for (unsigned i = 0; i < w1 * h1; i++) {
+    const unsigned c = IMG_RGB[i];
+    if (!IMG_LUT[c]) {
+      if (n >= IMG_NPAL) {
+        exact = false;
+        break;
+      }
+      img.pal[n] = c;
+      IMG_LUT[c] = ++n;
+    }
+  }
+  if (!exact)
+    for (unsigned i = 0; i < 216; i++)
+      img.pal[i] = ((i / 36) * 31 + 2) / 5 | ((i / 6 % 6) * 31 + 2) / 5 << 5 | ((i % 6) * 31 + 2) / 5 << 10;
+
+  unsigned k = 240 / w1;
+  if (160 / h1 < k)
+    k = 160 / h1;
+  const unsigned ow = w1 * k, oh = h1 * k, ox = (240 - ow) / 2, oy = (160 - oh) / 2;
+  for (unsigned y = 0; y < 160; y++) {
+    memset(img.row8, IMG_BORDER, sizeof(img.row8));
+    if (y >= oy && y < oy + oh) {
+      const unsigned sy = (y - oy) / k;
+      dma_memcpy16(img.row16, (const void*)&IMG_RGB[sy * w1], w1);
+      for (unsigned x = 0; x < ow; x++) {
+        const unsigned c = img.row16[x / k];
+        img.row8[ox + x] = exact ? IMG_PAL0 + IMG_LUT[c] - 1 : img_dith(c, x, y);
+      }
+    }
+    dma_memcpy16(&IMG_SCR[y * 240], img.row8, 120);
+  }
+}
+
+static void img_palette(bool show) {
+  txt_mem(true);
+  for (unsigned i = IMG_PAL0; i <= IMG_BORDER; i++) {
+    uint16_t c;
+    if (show)
+      c = (i == IMG_BORDER) ? 0 : img.pal[i - IMG_PAL0];
+    else
+      c = IMG_SAVED[i];
+    MEM_PALETTE[i] = fade_buf[i] = c;
+  }
+  txt_mem(false);
+}
+
+static void image_close(void) {
+  if (img.shown)
+    img_palette(false);
+  img.shown = false;
+  spop.pop_num = POPUP_NONE;
+}
+
+// Loads and shows a picture (the viewer is open already when going to the next one).
+static void image_show(const char *fn) {
+  FIL fd;
+  bool ok = FR_OK == f_open(&fd, fn, FA_READ);
+  if (ok) {
+    uint8_t in[1024];
+    UINT rd = 1;
+    unsigned pos = 0;
+    while (ok && rd) {
+      if (FR_OK != f_read(&fd, in, sizeof(in), &rd) || pos + rd > IMG_MAXFILE)
+        ok = false;
+      else if (rd) {
+        txt_mem(true);
+        dma_memcpy16(&TXT_BUF[pos], in, (rd + 1) / 2);
+        txt_mem(false);
+        pos += rd;
+      }
+    }
+    f_close(&fd);
+    img.len = pos;
+  }
+  if (ok) {
+    txt_mem(true);
+    ok = (ib(0) == 0xFF && ib(1) == 0xD8) ? img_jpeg() : img_bmp();
+    if (ok)
+      img_build();
+    txt_mem(false);
+  }
+  if (!ok) {
+    spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
+    image_close();
+    return;
+  }
+  strbcpy(img.path, fn, sizeof(img.path));
+  if (!img.shown) {
+    txt_mem(true);
+    for (unsigned i = 0; i < 256; i++)
+      IMG_SAVED[i] = MEM_PALETTE[i];
+    txt_mem(false);
+    img.shown = true;
+  }
+  img_palette(true);
+  spop.pop_num = POPUP_IMAGE;
+  spop.anim = 0;
+}
+
+static void image_open(const char *fn) {
+  show_loading();
+  image_show(fn);
+}
+
+// The next (dir > 0) or previous picture of the folder that is listed in the file browser
+static void image_nav(int dir) {
+  const char *name = file_basename(img.path);
+  const unsigned dl = name - img.path;
+  const int cnt = smenu.browser.dispentries;
+  if (strlen(smenu.browser.cpath) != dl || strncmp(img.path, smenu.browser.cpath, dl))
+    return;
+  int cur = -1;
+  for (int i = 0; i < cnt && cur < 0; i++)
+    if (!sdr_state->filefilter[i]->isdir && !strcmp(sdr_state->filefilter[i]->fname, name))
+      cur = i;
+  for (int n = 1; cur >= 0 && n < cnt; n++) {
+    const t_centry *e = sdr_state->filefilter[(cur + dir * n + cnt * 2) % cnt];
+    const char *ext = find_extension(e->fname);
+    if (!e->isdir && ext && img_ext(ext)) {
+      char path[MAX_FN_LEN];
+      strcpy(path, smenu.browser.cpath);
+      strcat(path, e->fname);
+      show_loading();
+      image_show(path);
+      return;
+    }
+  }
+}
+
+static void render_image_popup(volatile uint8_t *frame) {
+  txt_mem(true);
+  dma_memcpy16(frame, (const void*)IMG_SCR, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+  txt_mem(false);
+}
+
+static void keypress_popup_image(unsigned newkeys) {
+  if (newkeys & (KEY_BUTTLEFT | KEY_BUTTL))
+    image_nav(-1);
+  else if (newkeys & (KEY_BUTTRIGHT | KEY_BUTTR))
+    image_nav(1);
+}
+
 static void render_text_popup(volatile uint8_t *frame) {
   static const char * const encs[] = { "UTF-8", "UTF-16", "UTF-16", "GBK" };
   const unsigned pw = txt_pw(), ph = txt_ph(), fh = txt_fh(), rh = txt_rh();
@@ -4414,6 +4713,7 @@ static const struct {
   { render_gba_norload,    GbaNorLoadCNT },
   #endif
   { render_text_popup,     1 },
+  { render_image_popup,    1 },
   { render_system,         1, SYS_LEFT, SW_TOP },
 };
 
@@ -6002,6 +6302,8 @@ static void menu_keypress_inner(unsigned newkeys) {
     if ((newkeys & KEY_BUTTB) && !(spop.pop_num == POPUP_TEXT && tmenu.open)) {
       if (spop.pop_num == POPUP_TEXT)
         text_close();       // (remembers the reading position)
+      if (spop.pop_num == POPUP_IMAGE)
+        image_close();
       spop.pop_num = POPUP_NONE;
     }
     else {
@@ -6016,6 +6318,7 @@ static void menu_keypress_inner(unsigned newkeys) {
         keypress_popup_norload,
         #endif
         keypress_popup_text,
+        keypress_popup_image,
         keypress_popup_system,
       };
       keyfns[spop.pop_num](newkeys);
