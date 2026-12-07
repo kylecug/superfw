@@ -119,6 +119,12 @@ OpenRouter 免费推理模型没输出不是 TPM 封顶：是 16000 token 预算
 - 牧场物语矿石镇：旧版 52KB 后面追加 faz《Item Guide》、V Jasper《Cooking Guide》、Kimby《Building/Furnishing Guide》的翻译 3 章 = guide-final\牧场物语矿石镇合并.txt 103KB。这三份是参考表不是流程，真正的流程仍只有旧版 B 站专栏。
 - 两本**都还没放卡**（放卡前先确认卡上目标是我们自己的旧文件）。
 
+自动队列（2026-12-06 夜，`tools/guides/swbook.py` + `autobook.py`：给 StrategyWiki 游戏名自动抓目录→分章→Gemini 翻译→补翻→拼装，每个 key 一条队列，一本做完自动下一本；成品在会话 scratchpad 的 auto\<名字>ook.txt，另存 guide-final\<游戏>_新译.txt，**不覆盖旧文件**，都**还没放卡**）：
+- 篇幅明显超过旧版、建议采用：逆转裁判 1（286KB）/2（233KB）/3（255KB）——另做了加上旧版中文流程附录的 逆转裁判N_合并.txt（英文版人名 Phoenix Wright 与卡上中文版不一致，附录用于对照）；洛克人 Zero 2（357KB，旧 122KB）；最终幻想 6（339KB，旧 173KB，但原文是 SFC/PS 版，GBA 版有差异）；马力欧与路易吉 RPG（75KB，补全古哈尔湖之后）。
+- 和旧版差不多、需看内容再定：王国之心记忆之链（144KB 对旧 187KB）、瓦力欧寻宝记（146KB 对 142KB）、新约圣剑传说（73KB 对 71KB）、最终幻想 4（294KB 对 292KB，SFC/PS 版）。
+- 比旧版薄、不要替换：密特罗德融合（36KB 对 192KB）、高级战争 2（48KB 对 147KB）、洛克人 Zero 1（60KB 对 138KB）、最终幻想 1+2（67KB 对 119KB）、封印之剑（9KB：StrategyWiki 上大部分章节页是空的）、洛克人 Zero 3（65KB 对 127KB）、Zero 4（27KB 对 58KB）。这些要换来源（agy 查资料或 GameFAQs 类 FAQ）。
+- Gemini 免费 key 每天只有 500 次请求：key 1 在做完宝可梦、地球冒险、黄金太阳等之后当天用完，报 429（错误信息写 generate_content_free_tier_requests limit 500）；key 2 当晚还能用。翻一本约 20～80 次请求，所以一个 key 一天大约能翻 10 本左右。
+
 没做成的：洛克人 EXE 3（找不到完整英文流程：StrategyWiki 只有 43KB 草稿，video-games-museum 的 23963 只是 BOSS FAQ，要走 agy 或给日文/中文来源）。高级战争 1 有 FAQ（video-games-museum 21394，64KB）但旧版已 26KB，提升有限，暂缓。
 
 下一批：恶魔城 晓月圆舞曲/白夜协奏曲、宝可梦系列、其余队列（需要先找到够详细的英文原文）。
