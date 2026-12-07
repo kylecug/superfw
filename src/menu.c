@@ -4316,12 +4316,12 @@ static void render_txt_menu(volatile uint8_t *frame) {
 // 16 bit writes only): the file is copied there, decoded to BGR555, then to the 8 bit screen. The
 // colors become the palette if there are few enough, otherwise a 6x6x6 cube with ordered dithering.
 // The palette entries 20..239 are borrowed while the picture is shown (saved in the SDRAM).
-#define IMG_MAXFILE   (1024 * 1024)
+#define IMG_MAXFILE   (4 * 1024 * 1024)                              // Biggest file (kept at the start of the buffer)
 #define IMG_MAXPIX    (512 * 1024)                                   // Biggest decoded picture (pixels)
-#define IMG_RGB       ((volatile uint16_t*)(TXT_BUF + 0x100000))     // Decoded picture (w1 x h1)
-#define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x200000))     // BGR555 -> palette number + 1
-#define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x210000))      // The 240x160 screen (palette numbers)
-#define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x220000))     // The palette of the menu
+#define IMG_RGB       ((volatile uint16_t*)(TXT_BUF + 0x400000))     // Decoded picture (w1 x h1)
+#define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x500000))     // BGR555 -> palette number + 1
+#define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x510000))      // The 240x160 screen (palette numbers)
+#define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x520000))     // The palette of the menu
 #define IMG_PAL0      20
 #define IMG_NPAL      219
 #define IMG_BORDER    239
