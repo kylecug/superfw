@@ -114,6 +114,11 @@ OpenRouter 免费模型对比（同一份洛克人 EXE 1 原文）：16 个免�
 宝可梦（2026-12-06 晚，Gemini API 两个 key 各翻一本，各约 10 分钟，没限流）：火红/叶绿（KeyBlade999 FAQ v2.00，11 章 242KB）→ guide-final\宝可梦火红叶绿_新译.txt；红/蓝宝石（dmon2 FAQ v3.62，15 章 205KB，Pokédex/特性/招式等纯数据表没翻）→ guide-final\宝可梦红蓝宝石_新译.txt（guide-final 里原有的 宝可梦红蓝宝石绿宝石.txt 32KB 没动）。**还没放卡**；放卡前要先看卡上这几个 ROM 的 txt 是不是我们自己放的旧版（叶绿/火红的旧版文件在 guide-final 里找不到，要以卡上的为准做备份）。名称用 Gemini 自带的官方中文译名，个别招式译名（如「穴掘」）没核实。
 OpenRouter 免费推理模型没输出不是 TPM 封顶：是 16000 token 预算被推理用光（finish=length），把 reasoning 调 low、max_tokens 提到 32000 后 ernie-5.5-flash、nemotron-3.5-super-vl 都出了结果（慢，每块 57～92 秒）；ortrans.py 已加 --reasoning、--max-tokens 选项。
 
+地球冒险 3 / 牧场物语（2026-12-06 晚，Gemini API 两个 key 并行，各约 5 分钟）：
+- 地球冒险 3：StrategyWiki 英文（8 章流程是道具位置表、角色、装备道具）翻译 10 章 + 旧版中文剧情流程做附录第十一章 = guide-final\地球冒险3合并.txt 159KB（原 35KB 没动）。第 6 章在原站只有占位，和第 7 章合并。
+- 牧场物语矿石镇：旧版 52KB 后面追加 faz《Item Guide》、V Jasper《Cooking Guide》、Kimby《Building/Furnishing Guide》的翻译 3 章 = guide-final\牧场物语矿石镇合并.txt 103KB。这三份是参考表不是流程，真正的流程仍只有旧版 B 站专栏。
+- 两本**都还没放卡**（放卡前先确认卡上目标是我们自己的旧文件）。
+
 没做成的：洛克人 EXE 3（找不到完整英文流程：StrategyWiki 只有 43KB 草稿，video-games-museum 的 23963 只是 BOSS FAQ，要走 agy 或给日文/中文来源）。高级战争 1 有 FAQ（video-games-museum 21394，64KB）但旧版已 26KB，提升有限，暂缓。
 
 下一批：恶魔城 晓月圆舞曲/白夜协奏曲、宝可梦系列、其余队列（需要先找到够详细的英文原文）。
