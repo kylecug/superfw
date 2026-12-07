@@ -107,7 +107,13 @@ high / medium 对照实验（斯塔菲 2，两边独立查资料）：high 版�
 - 要点来源：GiroroGochou 的 GameFAQs FAQ（video-games-museum.com 有 PDF 镜像：洛克人 EXE 1 是 23917，EXE 2 是 24014）；StrategyWiki 的 Mega Man Battle Network 第 6 关以后页面是空的，Golden Sun 的 Minigames/Psynergy/Boss 页面也是空的。
 - 待办：用户提供 OpenRouter key（已充值 10 美元，免费模型每天 1000 次）后，可试免费模型的翻译质量；多 key 并行跑多本。
 
-下一批：洛克人 EXE 3 起、黄金太阳 2、其余队列。
+黄金太阳 2（2006-12-06 晚，Gemini API 两个 key 并行从两头翻，约 10 分钟，没限流）：StrategyWiki 英文流程翻译 12 章 291KB + 旧版精简流程（中文译名）做附录 = 黄金太阳2合并.txt 373KB，存在 guide-final，**还没放卡**（F: 盘当时不在系统里）。放卡目标：F: \黄金太阳2 失落的时代.txt、F:-RPG\黄金太阳2-失落的时代[简].txt（覆盖我们自己的 82KB 旧版；旧版备份 guide-final\黄金太阳2_旧版精简.txt，纯新译版 黄金太阳2_新译.txt）。
+
+OpenRouter 免费模型对比（同一份洛克人 EXE 1 原文）：16 个免费模型里只有 nvidia/nemotron-3-ultra-550b-a55b:free 翻出了结果，质量不输 Gemini 3.5 flash lite（步骤 70/70、术语一致，甚至更统一），但每块约 150 秒（Gemini 3～5 秒）；ernie-5.5-flash、nemotron-3.5-super-vl、flint 是推理模型，16000 token 全被推理用光输出为空，gemma-4-31b 一直 429。结论：OpenRouter 只当备用。脚本 `tools/guides/ortrans.py`（读仓库根的 Openrouter_API_KEY 文件，已 gitignore）。
+
+没做成的：洛克人 EXE 3（找不到完整英文流程：StrategyWiki 只有 43KB 草稿，video-games-museum 的 23963 只是 BOSS FAQ，要走 agy 或给日文/中文来源）。高级战争 1 有 FAQ（video-games-museum 21394，64KB）但旧版已 26KB，提升有限，暂缓。
+
+下一批：恶魔城 晓月圆舞曲/白夜协奏曲、宝可梦系列、其余队列（需要先找到够详细的英文原文）。
 
 按优先级（动作 / 冒险 / RPG 先做，大致从小到大）：
 1. ~~斯塔菲的传说 1、2~~ 已重做
