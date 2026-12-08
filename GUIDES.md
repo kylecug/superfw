@@ -167,3 +167,11 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 **火焰纹章 烈火之剑（2026-12-07）**：找不到可抓的逐章流程英文原文（StrategyWiki 章节页全空，pixelguides 没有这个游戏，GameFAQs/fandom 403，Almar's 只有数据表）。退而求其次：Serenes Forest（serenesforest.net/blazing-sword/）的数据页（FAQ、加入条件、外传章节、道具位置、隐藏商店、军师、NPC、职业、地形、武器道具表、初始能力、成长率等 26 页）Gemini 翻译 = guide-final\烈火之剑_数据补充.txt 86KB（26 章），**是补充资料不是流程，没有替换旧版 47KB 的主攻略**，**还没放卡**。人名保留英文（Lyn/Eliwood/Hector），和旧版中文译名不一致。若要放卡，建议接在旧版后面作为附录。烈火之剑的逐章流程仍需要别的来源（日文/中文站，或用户提供 FAQ 文本）。
 
 **我们的太阳 1（Boktai，2026-12-07，Gemini API）**：pixelguides.org/boktai/（87 页：各区域流程、140 个拾取物、谜题解法、BOSS、角色等）→ 87 章 409KB（旧 55KB）= guide-final\我们的太阳_新译.txt，**还没放卡**。新脚本：`tools/guides/pgbook.py <站点slug> <工作目录> <key行> x`（抓 pixelguides 某游戏全部页面并去重）→ `pgtrans.py <目录> <key行> <编号...>`（强制中文翻译、原样英文自动重试）→ `pgasm.py <目录> <slug> <标题> <输出>`（一页一章拼装）。pixelguides 覆盖的 GBA 游戏：恶魔城 晓月圆舞曲/月之轮回、密特罗德 融合（只有约 70KB，太薄）/零点任务、召唤之夜铸剑物语 1/2、新约圣剑传说（Sword of Mana）、瓦力欧大陆 4、Sigma Star Saga、Shining Soul II、幻想传说、塞尔达 缩小帽/ALttP 等。个别页面 Gemini 总是原样输出英文（如 c77 谜题页，已改用小块+不同提示词重翻）；章节页多的游戏要注意它也抓了 treasure-/puzzle- 子页。
+
+**pixelguides 批量（2026-12-07，Gemini API，都还没放卡）**：
+- 恶魔城 晓月圆舞曲 → guide-final\恶魔城晓月圆舞曲_新译2.txt 191KB 26 章（旧 32KB；含敌人表，敌人表里的名字/掉落保留英文）。
+- 召唤之夜 铸剑物语 2 → 召唤之夜铸剑物语2_新译.txt 76KB 19 章（旧 34KB）。
+- 召唤之夜 铸剑物语 1（旧版没有）→ 召唤之夜铸剑物语1_新译.txt 273KB 18 章。
+- 密特罗德 零点任务（旧版没有）→ 密特罗德零点任务_新译.txt 99KB 22 章。
+- 教训：长术语表 pg_glossary.txt 会让 Gemini 对带对话的流程页（如铸剑物语 1 的迷宫页）整页原样输出英文；换成一句话短术语表（人名地名保留英文，对话也要译）+ 1200 字小块就正常。pgtrans.py 支持环境变量 PG_GLOSS（术语表路径）、PG_CHUNK（块大小）、PG_PROMPT。Boktai 用的是长术语表，英文长行很少（见下次抽查）。
+- Gemini key 每天 500 次，今天已跑了 Boktai、白夜、圣魔、这四本，key 1 可能已接近用完。
