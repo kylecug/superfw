@@ -94,4 +94,5 @@ def main():
     open(out, 'w', encoding='utf-8', newline='\n').write('\n\n'.join(res) + '\n')
     print('tokens in %d out %d; wrote %s' % (tin, tout, out))
 
-main()
+if __name__ == "__main__":
+    main()
