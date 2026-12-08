@@ -186,3 +186,5 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 - 幻想传说_新译2.txt 144KB（旧 134KB），表格里英文多，提升有限，不建议替换。
 - 光明之魂2_新译2.txt 250KB（旧 agy 版 197KB），英文长行 6 个，可选。
 - 新约圣剑传说_新译2.txt 84KB（旧 71KB），汉字少于英文，提升有限。
+
+**最终幻想 5（2026-12-08，StrategyWiki 英文 336KB，19 块）**：Gemini key 当日额度（500 次/天）用完，429 quota exceeded，已译 12/19 块，缺的块号见 scratchpad auto4\Final_Fantasy_V（src 有而 zh 没有的）；额度重置后（按太平洋时间午夜，北京时间约下午 4 点）用 `PG_GLOSS=tools/guides/pg_glossary_short.txt PG_CHUNK=1500 python -I tools/guides/pgtrans.py <目录> <key行> <缺的块号>` 续译，再用 swbook.assemble 拼装（groups.json 已有）。注意是 SFC/PS 版原文，GBA 版有新增职业和隐藏迷宫，译完要对比旧 5A（45KB）。
