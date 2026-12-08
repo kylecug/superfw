@@ -188,3 +188,5 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 - 新约圣剑传说_新译2.txt 84KB（旧 71KB），汉字少于英文，提升有限。
 
 **最终幻想 5（2026-12-08，StrategyWiki 英文 336KB，19 块）**：Gemini key 当日额度（500 次/天）用完，429 quota exceeded，已译 12/19 块，缺的块号见 scratchpad auto4\Final_Fantasy_V（src 有而 zh 没有的）；额度重置后（按太平洋时间午夜，北京时间约下午 4 点）用 `PG_GLOSS=tools/guides/pg_glossary_short.txt PG_CHUNK=1500 python -I tools/guides/pgtrans.py <目录> <key行> <缺的块号>` 续译，再用 swbook.assemble 拼装（groups.json 已有）。注意是 SFC/PS 版原文，GBA 版有新增职业和隐藏迷宫，译完要对比旧 5A（45KB）。
+
+**2026-12-08 放卡**：瓦力欧大陆4_新译 → 01-ACT\瓦力欧寻宝记[简].txt（旧版备份 card-backup-20261207\9-瓦力欧寻宝记[简].txt，哈希一致）。其余第二批新译按建议没放。**警告：F: 卷健康状态 Warning，F:\02-RPG 目录又读取报「文件或目录已损坏」（之前 04-AVG 也出现过）**，所以 02-RPG 没法写也没法核对，需要用户在电脑上对 F: 做 chkdsk；怀疑是读卡器/卡本身问题。我们 12-07 往 02-RPG 放的 4 个 txt（FF1+2、铸剑物语2、我们的太阳、…）需要在修好后重新校验。
