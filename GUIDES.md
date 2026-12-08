@@ -161,3 +161,5 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 **2026-12-07 agy 重做（medium，周额度 100% 起）**：洛克人 Zero 1（110KB，6 章，78 电子精灵）、Zero 4（85KB，14 章，旧 58KB）、最终幻想 1+2A（116KB，10 章，补全 FF2 和 Soul of Rebirth；时间迷宫是 PSP 版内容，只作附注）→ guide-final 里的 洛克人Zero1_重做.txt、洛克人Zero4_重做.txt、最终幻想1+2A_重做.txt，**都还没放卡**（F: 盘当时不在系统里；放卡前先备份卡上旧文件，并抽查正文）。用户说 agy 会员没有了，之后不再开 agy 任务；后续只用 Gemini API 翻译（key 次日重置）。
 
 **2026-12-07 Gemini API 自动队列**：恶魔城白夜协奏曲（StrategyWiki 只有 13KB，流程页全空）、密特罗德零点任务（7KB）、烈火之剑（StrategyWiki 无页面）都没有可用的英文原文，放弃；Almar's Guides 对白夜只有物品/敌人表没有流程。火焰纹章 圣魔之光石：StrategyWiki 英文翻译 57KB（旧 31KB）→ guide-final\火焰纹章圣魔之光石_新译.txt，覆盖到第 15 章和终章，**第 16～20 章原站是空页**，所以还没放卡，建议与旧版（31KB）对照后再定。白夜协奏曲/烈火之剑的详细流程要找别的来源（日文/中文站或 GameFAQs 类 FAQ）。
+
+**恶魔城 白夜协奏曲（2026-12-07，Gemini API）**：GameFAQs 直接抓是 403，改用 pixelguides.org/castlevania-harmony-of-dissonance/（20 页，基于 GameFAQs 上 Efrem Orizzonte 的 FAQ，Juste 篇美版）→ 翻译 20 章 261KB（旧版 69KB）= guide-final\恶魔城白夜协奏曲_新译.txt，**还没放卡**。含逐区路线、全收集、BOSS、遗物、魔法书、道具装备、敌人图鉴（表格里出没地点多保留英文）。坑：Gemini 对部分页面会原样输出英文，要检查每章汉字/字母比，不合格的用更强的提示词（「必须全部翻译」）小块重翻（scratchpad hodpg\forcetr.py）；页面里每段文字重复了一遍，翻前要按行去重。
