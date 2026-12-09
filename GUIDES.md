@@ -197,3 +197,5 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 - 没收录：特性大全、接触招式表、属性相克表、华丽大赛连续技表、版本历史和致谢。
 - 教训：模型偶尔凭空多写章节标记或整行乱码（现在 good() 校验标记序列）；只写 "Oldale" 这类简称时会猜错城镇（词表加了去掉 Town/City 的简称）；X Special/Guard Special 在项目里是缩写常量，要手工加别名；一块块并排的 ASCII 商店表用通用规则拆不干净，只能手工重写（empatch.py 里的 rep_region）。
 - 放卡前：F:\02-RPG\宝可梦-绿宝石[简].txt 是我们自己放的旧文件，先备份再覆盖并 cmp 校验。
+
+**2026-12-09 放卡**：绿宝石_新译 → F:\02-RPG\宝可梦-绿宝石[简].txt（旧稿备份在 guide-final\card-backup-20261209，哈希一致）和 F:\Pokeemerald_expansiion\pokeemerald.txt（和 pokeemerald.gba 同名同目录，新建），cmp 校验一致。
