@@ -190,3 +190,10 @@ agy 重做（2026-12-06 夜，medium，5 小时额度 100%→85% 左右，周额
 **最终幻想 5（2026-12-08，StrategyWiki 英文 336KB，19 块）**：Gemini key 当日额度（500 次/天）用完，429 quota exceeded，已译 12/19 块，缺的块号见 scratchpad auto4\Final_Fantasy_V（src 有而 zh 没有的）；额度重置后（按太平洋时间午夜，北京时间约下午 4 点）用 `PG_GLOSS=tools/guides/pg_glossary_short.txt PG_CHUNK=1500 python -I tools/guides/pgtrans.py <目录> <key行> <缺的块号>` 续译，再用 swbook.assemble 拼装（groups.json 已有）。注意是 SFC/PS 版原文，GBA 版有新增职业和隐藏迷宫，译完要对比旧 5A（45KB）。
 
 **2026-12-08 放卡**：瓦力欧大陆4_新译 → 01-ACT\瓦力欧寻宝记[简].txt（旧版备份 card-backup-20261207\9-瓦力欧寻宝记[简].txt，哈希一致）。其余第二批新译按建议没放。**警告：F: 卷健康状态 Warning，F:\02-RPG 目录又读取报「文件或目录已损坏」（之前 04-AVG 也出现过）**，所以 02-RPG 没法写也没法核对，需要用户在电脑上对 F: 做 chkdsk；怀疑是读卡器/卡本身问题。我们 12-07 往 02-RPG 放的 4 个 txt（FF1+2、铸剑物语2、我们的太阳、…）需要在修好后重新校验。
+
+**宝可梦 绿宝石（2026-12-09，Gemini API + 游戏自带译名，成品 guide-final\宝可梦绿宝石_新译.txt 377KB，还没放卡）**：卡上原来的绿宝石 txt 其实是红/蓝宝石的日文名旧稿（32KB，和官方译名版对不上），新版用 dmon2 的 Pokemon Emerald FAQ v0.42（用户提供 em.txt，GameFAQs 抓不了）。
+- 名字对照来自用户的汉化 pokeemerald：`D:\CODING\pokeemerald-expansion`（宝可梦、招式、特性、道具、装饰、训练家名字和职业、地名、徽章等，和游戏里显示的完全一致，比 PokeAPI 官译更准，比如 Sootopolis=琉璃市、Mt. Pyre=送神山、Cut=居合劈、徽章=岩石/拳击/电力/烈焰/天秤/白羽/心灵/雨滴）。
+- 工具（tools/guides）：`emglossary.py <pokeemerald目录> <gloss.json>` 从源码抽对照；`emguide.py prep/trans/titles/assemble` 清洗原文（拆 ASCII 方框、双栏、御三家对手表）→ 分块翻译（每块只附该块用到的名字）→ 拼装；`empatch.py` 补丁（模型漏译/错位的地方、乱掉的商店表手工重建、戏法屋密码取自游戏脚本）；`emcheck.py` 数字/英文残留/名字错位检查；`emcover.py` 列出词表没覆盖的专有名词。
+- 没收录：特性大全、接触招式表、属性相克表、华丽大赛连续技表、版本历史和致谢。
+- 教训：模型偶尔凭空多写章节标记或整行乱码（现在 good() 校验标记序列）；只写 "Oldale" 这类简称时会猜错城镇（词表加了去掉 Town/City 的简称）；X Special/Guard Special 在项目里是缩写常量，要手工加别名；一块块并排的 ASCII 商店表用通用规则拆不干净，只能手工重写（empatch.py 里的 rep_region）。
+- 放卡前：F:\02-RPG\宝可梦-绿宝石[简].txt 是我们自己放的旧文件，先备份再覆盖并 cmp 校验。
