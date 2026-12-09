@@ -1015,7 +1015,10 @@ static void prepare_gba_settings(t_load_gba_lcfg *data, bool uses_dsaving, uint3
 }
 
 
+static void show_loading(void);
+
 SIZE_OPT static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_patchgen) {
+  show_loading();     // (reads the header, patches and settings: takes a moment)
   if (fs > MAX_GBA_ROM_SIZE) {
     // The ROM is too big to be loaded!
     spop.alert_msg = msgs[lang_id][MSG_ERR_TOOBIG];
@@ -1081,6 +1084,7 @@ SIZE_OPT static void browser_open_gba(const char *fn, uint32_t fs, bool prompt_p
 
 #ifdef SUPPORT_NORGAMES
 SIZE_OPT static void browser_open_nor(const t_flash_game_entry * e) {
+  show_loading();
   // Use attributes to determine patched save method.
   const bool game_no_save = GET_GATTR_SAVEM(e->gattrs) <= SaveTypeNone;
   const bool game_uses_dsaving = (e->gattrs & GATTR_SAVEDS);
@@ -1194,6 +1198,7 @@ static void recent_reload() {
 }
 
 void start_emu_game(const t_emu_loader *ldinfo, const char *fn, uint32_t fs) {
+  show_loading();
   // Load: Sav/Reset Save: Reboot/Disable
   sram_filename_calc(fn, spop.p.load.l.savefn, save_path_default);
   t_sram_load_policy lp = check_file_exists(spop.p.load.l.savefn) ? SaveLoadSav : SaveLoadReset;
@@ -1676,8 +1681,7 @@ static void show_loading(void);
 
 SIZE_OPT static void browser_reload() {
   smenu.anim_state = 0;
-  if (smenu.browser.filecount > 100)
-    show_loading();      // Reading a big directory takes a moment
+  show_loading();      // Reading a directory takes a moment
 
   unsigned fcount = 0;
   DIR d;
@@ -5341,6 +5345,7 @@ SIZE_OPT static void keypress_popup_loadgba(unsigned newkeys) {
       spop.alert_msg = msgs[lang_id][MSG_REMEMB_CFG_OK];
     }
     else if (GbaLoadPopInfo == spop.submenu) {
+      show_loading();
       // Insert the ROM into the recent list (or move it around). Flush to disk!
       if (recent_menu)
         insert_recent_flush(spop.p.load.i.romfn, FLAG_RECENT_SD);
@@ -5608,6 +5613,7 @@ SIZE_OPT static void keypress_popup_norload(unsigned newkeys) {
       bool uses_igm   = e->gattrs & GATTR_IGM;
       bool uses_rtc   = e->gattrs & GATTR_RTC;
 
+      show_loading();
       t_dirsave_info dsinfo;
       unsigned errsave = prepare_savegame(
         spop.p.norld.l.sram_load_type, spop.p.norld.l.sram_save_type,
@@ -5793,6 +5799,7 @@ SIZE_OPT static void keypress_popup_filemgr(unsigned newkeys) {
           .use_dsaving = autosave_prefer_ds
         };
         load_rom_settings(path, &ld_sett, NULL);
+        show_loading();
 
         if (!prepare_gba_info(&spop.p.norwr.i, &ld_sett, path, e->filesize, false))
           spop.alert_msg = msgs[lang_id][MSG_ERR_READ];
@@ -6094,6 +6101,7 @@ SIZE_OPT static void keypress_menu_settings(unsigned newkeys) {
     spop.rtcpop.callback = accept_rtc;
   }
   if (newkeys & KEY_BUTTA && smenu.set.selector == SettSave) {
+    show_loading();
     bool ok = save_settings();
     ok = save_ui_settings() && ok;
     if (ok)
