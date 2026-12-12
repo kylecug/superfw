@@ -611,6 +611,10 @@ static unsigned tobjnum;
 static int list_sp;               // List scroll (pixels): content line list_vy0 + list_sp is at the top
 static bool list_on;              // The list layer is shown in this frame
 static int list_vy0, list_vy1;    // List viewport (screen lines)
+static int list_vx1;              // and where the list ends on the right (the info panel follows)
+static int list_dx;               // Horizontal offset of the list (folder and tab transitions)
+#define LT_DIST        64         // Pixels the list slides in from
+#define LT_FRAMES      14         // and how long it takes
 static int ovl_dy;                // Overlay layer offset (the START window slides with the scroll register)
 static bool ovl_slide_ok;         // Nothing else is on the overlay: the START window can slide that way
 static unsigned art_spr_gen = ~0U;
@@ -1800,12 +1804,13 @@ static void flashbrowser_reload() {
 
 // Tile mode: icons of the list rows are given in list space, the hardware clips them to the list
 // viewport. The page icons go behind the overlay layer (priority 2), the overlay ones on top of it.
-static bool icon_pos(unsigned x, unsigned y, unsigned *oy, unsigned *prio) {
+static bool icon_pos(unsigned *x, unsigned y, unsigned *oy, unsigned *prio) {
   int yy = (int)y;
   *prio = 0;
   if (tilemode) {
     const unsigned l = tl_cur_layer();
     if (l == TL_LIST) {
+      *x = (*x + list_dx) & 0x1FF;
       yy -= list_sp;
       if (yy + 16 <= list_vy0 || yy >= list_vy1)
         return false;
@@ -1818,7 +1823,7 @@ static bool icon_pos(unsigned x, unsigned y, unsigned *oy, unsigned *prio) {
 
 static inline void render_icon(unsigned x, unsigned y, unsigned iconn) {
   unsigned oy, prio;
-  if (icon_pos(x, y, &oy, &prio))
+  if (icon_pos(&x, y, &oy, &prio))
     fobjs[objnum++] = (t_oamobj){x, oy, 8*iconn | (prio << 10) };
 }
 
@@ -1845,7 +1850,7 @@ static void popup_selbar(volatile uint8_t *frame, unsigned selector) {
 
 static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
   unsigned oy, prio;
-  if (icon_pos(x, y, &oy, &prio))
+  if (icon_pos(&x, y, &oy, &prio))
     fobjs[objnum++] = (t_oamobj){x, oy | 0x0400, 8*iconn | (prio << 10) };
 }
 
@@ -2384,11 +2389,12 @@ static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int
     list_sp = scr16 / 16;
     list_vy0 = LIST_Y0;
     list_vy1 = list_bot;
+    list_vx1 = SCREEN_WIDTH - pw;
 
     int sy = LIST_Y0 + (listanim[tab].sel.cur - scr16) / 16;
     sy = MAX(sy, LIST_Y0);
     sy = MIN(sy, list_bot - LIST_ROWH);
-    spr_bar(2, sy, SCREEN_WIDTH - 2 - sbw - pw);
+    spr_bar(2 + list_dx, sy, SCREEN_WIDTH - 2 - sbw - pw - MAX(list_dx, 0));
 
     const int c0 = clip_y0, c1 = clip_y1;
     clip_y0 = -0x40000000;
@@ -3672,11 +3678,19 @@ static void update_effects(void) {
     } else if (dim_level) {
       REG_BLDCNT = 0x00FF;
       REG_BLDY = dim_bldy[dim_level];
+    } else if (list_dx) {
+      // The list fades in as it slides: BG2 blended over the page (BG1, backdrop).
+      const int d = list_dx < 0 ? -list_dx : list_dx;
+      const unsigned eva = 16 - MIN(d * 16 / LT_DIST, 12);
+      REG_BLDCNT = 0x0040 | 0x0004 | 0x0200 | 0x2000;
+      REG_BLDALPHA = eva | ((16 - eva) << 8);
+      REG_BLDY = 0;
     } else {
       REG_BLDCNT = 0x1F40;
       REG_BLDY = 0;
     }
-    REG_BLDALPHA = 0x0808;
+    if (fade_level || dim_level || !list_dx)
+      REG_BLDALPHA = 0x0808;
     MEM_PALETTE[256 + SEL_COLOR] = press_flash ? themes[menu_theme].hi_color : themes[menu_theme].hi_blend;
     MEM_PALETTE[SEL_COLOR] = press_flash ? themes[menu_theme].fg_color : themes[menu_theme].hi_color;
     tl_pal_sync();
@@ -5153,6 +5167,48 @@ static void tile_commit(void) {
   tl_commit(list_sp, list_vy0, list_on ? list_vy1 : -1);
 }
 
+// Switching tabs or folders slides the new list in (from the right when going forward/deeper,
+// from the left when going back), fading it in.
+static void list_transition(void) {
+  static unsigned prev_tab = ~0U;
+  static uint32_t prev_path;
+  static unsigned prev_len;
+  const unsigned tab = smenu.menu_tab;
+  const char *cp = smenu.browser.cpath;
+  uint32_t h = 2166136261U;
+  unsigned len = 0;
+  for (; cp[len]; len++)
+    h = (h ^ (uint8_t)cp[len]) * 16777619U;
+
+  int dir = 0;
+  if (prev_tab != ~0U) {
+    if (tab != prev_tab)
+      dir = tab > prev_tab ? 1 : -1;
+    else if (tab == MENUTAB_ROMBROWSE && h != prev_path)
+      dir = len >= prev_len ? 1 : -1;
+  }
+  prev_tab = tab;
+  prev_path = h;
+  prev_len = len;
+
+  // Ease out (cubic) over LT_FRAMES frames
+  static int lt_dir;
+  static unsigned lt_t;
+  if (dir && ui_anim) {
+    lt_dir = dir;
+    lt_t = 0;
+  } else if (lt_dir)
+    lt_t += MIN(anim_frames, 2);  // Don't skip the slide after a slow load
+  if (!ui_anim || lt_t >= LT_FRAMES)
+    lt_dir = 0;
+  if (lt_dir) {
+    const int r = LT_FRAMES - lt_t;          // (LT_FRAMES .. 1)
+    list_dx = lt_dir * LT_DIST * r * r * r / (LT_FRAMES * LT_FRAMES * LT_FRAMES);
+    render_busy = true;
+  } else
+    list_dx = 0;
+}
+
 static void menu_render_tiles(unsigned fcnt) {
   volatile uint8_t *frame = MEM_VRAM_U8;      // (not used by the helpers in tile mode)
   tl_begin();
@@ -5164,6 +5220,7 @@ static void menu_render_tiles(unsigned fcnt) {
 
   // The page: tab bar, the current list (or its empty state), the footer
   tl_layer(TL_PAGE);
+  list_transition();
   tl_grad(0, SCREEN_WIDTH, 0, 15, TL_NIB_GLOSS, 4);                     // Glossy bar
   tl_grad(0, SCREEN_WIDTH, 15, 16, TL_NIB_EDGE, 1);                     // with an edge below
   render_tabbar(frame);
@@ -5226,6 +5283,10 @@ static void menu_render_tiles(unsigned fcnt) {
   if (wr > wl && wb > wt) {
     REG_WIN0H = (wl << 8) | wr;
     REG_WIN0V = (wt << 8) | wb;
+  } else if (list_on && list_dx && list_vx1 < SCREEN_WIDTH) {
+    // No pop-up: while the list slides, window 0 keeps it off the info panel
+    REG_WIN0H = (list_vx1 << 8) | SCREEN_WIDTH;
+    REG_WIN0V = (list_vy0 << 8) | list_vy1;
   } else {
     REG_WIN0H = 0;
     REG_WIN0V = 0;
@@ -5370,6 +5431,7 @@ void menu_flip() {
       MEM_OAM[n*4+2] = 0;
     }
     REG_BGxVOFS(2) = list_sp & 0x1FF;
+    REG_BGxHOFS(2) = (unsigned)(-list_dx) & 0x1FF;
     REG_BGxVOFS(0) = (unsigned)(-ovl_dy) & 0x1FF;
     REG_DISPCNT = 0x0040 | 0x0100 | 0x0200 | (list_on ? 0x0400 : 0) | 0x1000 | 0x6000;
     return;
