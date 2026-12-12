@@ -64,7 +64,6 @@
 #define REG_BLDCNT       (*((volatile uint16_t *) 0x04000050))
 #define REG_BLDALPHA     (*((volatile uint16_t *) 0x04000052))
 #define REG_BLDY         (*((volatile uint16_t *) 0x04000054))
-#define REG_MOSAIC       (*((volatile uint16_t *) 0x0400004C))
 #define REG_SOUND2CNT_L  (*((volatile uint16_t *) 0x04000068))
 #define REG_SOUND2CNT_H  (*((volatile uint16_t *) 0x0400006C))
 #define REG_SOUND4CNT_L  (*((volatile uint16_t *) 0x04000078))

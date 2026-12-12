@@ -615,8 +615,6 @@ static int list_vy0, list_vy1;    // List viewport (screen lines)
 static struct {
   uint16_t win0h, win0v, win1h, win1v, winin, winout, bldcnt, bldalpha, bldy;
 } tl_regs;
-static uint8_t ovl_mosaic;        // Frames left of the pop-up mosaic intro
-#define OVL_MOSAIC_FRAMES  8
 static int list_vx1;              // and where the list ends on the right (the info panel follows)
 static int list_dx;               // Horizontal offset of the list (folder and tab transitions)
 #define LT_DIST        64         // Pixels the list slides in from
@@ -5275,17 +5273,14 @@ static void menu_render_tiles(unsigned fcnt) {
   if (wtop < SCREEN_HEIGHT - 2) {
     wl = SYS_LEFT; wt = wtop; wr = CW_RIGHT; wb = MIN(CW_BOTTOM, SCREEN_HEIGHT);
   }
-  // Pop-ups (not the START window) materialize with a quick mosaic effect on the overlay layer
+  // A pop-up that opens takes a frame or two to draw and its strips reach the VRAM as they are
+  // drawn: keep the overlay hidden until the flip shows it whole (no half drawn window).
   {
     static bool prev_pop;
     const bool pop = small_win || spop.qpop.message || spop.rtcpop.callback || spop.alert_msg;
-    if (pop && !prev_pop && ui_anim && wtop >= SCREEN_HEIGHT - 2)
-      ovl_mosaic = OVL_MOSAIC_FRAMES;
-    else
-      ovl_mosaic = ovl_mosaic > anim_frames ? ovl_mosaic - anim_frames : 0;
+    if (pop && !prev_pop && wtop >= SCREEN_HEIGHT - 2)   // (not over the START window)
+      REG_DISPCNT &= ~0x0100;
     prev_pop = pop;
-    if (ovl_mosaic)
-      render_busy = true;
   }
   if (small_win) {
     popup_window_rect(&wl, &wt, &wr, &wb);
@@ -5478,10 +5473,6 @@ void menu_flip() {
     REG_BLDCNT = tl_regs.bldcnt;
     REG_BLDALPHA = tl_regs.bldalpha;
     REG_BLDY = tl_regs.bldy;
-    static const uint8_t mos_lut[OVL_MOSAIC_FRAMES + 1] = { 0, 1, 1, 2, 2, 3, 4, 5, 6 };
-    const unsigned m = mos_lut[ovl_mosaic];
-    REG_MOSAIC = m | (m << 4);
-    REG_BGxCNT(0) = TL_BG0CNT | (m ? 0x40 : 0);
     REG_DISPCNT = 0x0040 | 0x0100 | 0x0200 | (list_on ? 0x0400 : 0) | 0x1000 | 0x6000;
     return;
   }
