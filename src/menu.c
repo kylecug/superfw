@@ -599,6 +599,14 @@ static unsigned tobjnum;
 #define SPR_ART        64         // 3x3 32x32 sprites of the cover picture
 #define OPAL_BAR       254        // OBJ palette entries: selection bar, scroll thumb
 #define OPAL_THUMB     253
+#define TL_NIB_BGGRAD  6          // Tile palette: background gradient (5 shades), a bars edge line
+#define TL_NIB_EDGE    11         // and the bars gloss (4 shades)
+#define TL_NIB_GLOSS   12
+#define OPAL_BAR_HL    248        // Selection bar shades (top edge, upper half, lower half, bottom)
+#define OPAL_BAR_1     249
+#define OPAL_BAR_2     250
+#define OPAL_BAR_3     251
+#define OPAL_BAR_4     252
 
 static int list_sp;               // List scroll (pixels): content line list_vy0 + list_sp is at the top
 static bool list_on;              // The list layer is shown in this frame
@@ -2213,6 +2221,16 @@ static const char *art_region(char c) {
 
 // Draws the graphics of the bar and thumb sprites (OBJ VRAM below the icons, the bitmap mode uses
 // that memory for its second frame) and reloads the icons.
+// Selection bar row colors: a light top edge, lighter upper half, darker lower half and edge.
+static unsigned bar_shade(int y, int h) {
+  if (y == 0)
+    return OPAL_BAR_HL;
+  if (y == h - 1)
+    return OPAL_BAR_4;
+  static const uint8_t mid[4] = { OPAL_BAR_1, OPAL_BAR_2, OPAL_BAR, OPAL_BAR_3 };
+  return mid[y * 4 / h];
+}
+
 static void tile_gfx_init(void) {
   uint8_t buf[512];
   const int h = LIST_ROWH;
@@ -2223,7 +2241,7 @@ static void tile_gfx_init(void) {
       const int ins = d < 4 ? round_inset[d] : 0;
       for (int x = 0; x < 32; x++)
         if (part == 1 || (part == 0 && x >= ins) || (part == 2 && x < 32 - ins))
-          buf[SPR8_PIX(4, x, y)] = OPAL_BAR;
+          buf[SPR8_PIX(4, x, y)] = bar_shade(y, h);
     }
     dma_memcpy16(&OBJ_LO_TILES[(SPR_BAR_L + part * 16) * 32], buf, 512 / 2);
   }
@@ -2518,7 +2536,11 @@ static void draw_empty_state(volatile uint8_t *frame, const char *line1, const c
 
 // Bottom bar: the key hints, starting at the left.
 static void render_list_footer(volatile uint8_t *frame, unsigned hint_msg) {
-  fill_rect(frame, 0, LIST_FOOTER_Y, SCREEN_WIDTH, LIST_FOOTER_H, FG_COLOR);
+  if (tilemode && tl_cur_layer() == TL_PAGE) {
+    tl_grad(0, SCREEN_WIDTH, LIST_FOOTER_Y, LIST_FOOTER_Y + 1, TL_NIB_EDGE, 1);
+    tl_grad(0, SCREEN_WIDTH, LIST_FOOTER_Y + 1, LIST_FOOTER_Y + LIST_FOOTER_H, TL_NIB_GLOSS, 4);
+  } else
+    fill_rect(frame, 0, LIST_FOOTER_Y, SCREEN_WIDTH, LIST_FOOTER_H, FG_COLOR);
   draw_text_ovf(msgs[lang_id][hint_msg], frame, 4, LIST_FOOTER_TXT_Y, SCREEN_WIDTH - 8);
 }
 
@@ -3562,15 +3584,40 @@ static void fade_apply(unsigned level) {
 }
 
 // Copies the menu colors to the palette bank of the tiles and to the sprite palette entries.
+// Mixes two BGR555 colors: t/16 of b.
+static uint16_t mix555(unsigned a, unsigned b, unsigned t) {
+  unsigned r = 0;
+  for (unsigned sh = 0; sh < 15; sh += 5) {
+    const unsigned ca = (a >> sh) & 31, cb = (b >> sh) & 31;
+    r |= ((ca * (16 - t) + cb * t + 8) / 16) << sh;
+  }
+  return r;
+}
+
+// Tile mode palette: bank TL_PALBANK holds the theme colors (nibbles 1..5), the page background
+// gradient (TL_NIB_BGGRAD, 6 shades) and the bars gloss (TL_NIB_GLOSS, 4 shades). The selection bar
+// sprite has its own shades.
 static void tl_pal_sync(void) {
   volatile uint16_t *b = &MEM_PALETTE[TL_PALBANK * 16];
-  b[1] = MEM_PALETTE[FG_COLOR];
-  b[2] = MEM_PALETTE[BG_COLOR];
+  const unsigned fg = MEM_PALETTE[FG_COLOR], bg = MEM_PALETTE[BG_COLOR];
+  const unsigned sel = MEM_PALETTE[SEL_COLOR];
+  b[1] = fg;
+  b[2] = bg;
   b[3] = MEM_PALETTE[FT_COLOR];
   b[4] = MEM_PALETTE[HI_COLOR];
-  b[5] = MEM_PALETTE[SEL_COLOR];
-  MEM_PALETTE[256 + OPAL_BAR] = MEM_PALETTE[SEL_COLOR];
-  MEM_PALETTE[256 + OPAL_THUMB] = MEM_PALETTE[HI_COLOR];
+  b[5] = sel;
+  for (unsigned i = 0; i < 5; i++)                  // Background: towards the bars color
+    b[TL_NIB_BGGRAD + i] = mix555(bg, fg, i * 5 / 4);
+  b[TL_NIB_EDGE] = mix555(fg, 0, 3);
+  for (unsigned i = 0; i < 4; i++)                  // Bars: lit from the top
+    b[TL_NIB_GLOSS + i] = mix555(fg, 0x7FFF, (3 - i) * 3);
+  MEM_PALETTE[256 + OPAL_BAR_HL] = mix555(sel, 0x7FFF, 8);
+  MEM_PALETTE[256 + OPAL_BAR_1] = mix555(sel, 0x7FFF, 4);
+  MEM_PALETTE[256 + OPAL_BAR_2] = mix555(sel, 0x7FFF, 2);
+  MEM_PALETTE[256 + OPAL_BAR] = sel;
+  MEM_PALETTE[256 + OPAL_BAR_3] = mix555(sel, 0, 2);
+  MEM_PALETTE[256 + OPAL_BAR_4] = mix555(sel, 0, 4);
+  MEM_PALETTE[256 + OPAL_THUMB] = mix555(sel, 0, 1);
 }
 
 static void render_toast(volatile uint8_t *frame) {
@@ -5117,9 +5164,10 @@ static void menu_render_tiles(unsigned fcnt) {
 
   // The page: tab bar, the current list (or its empty state), the footer
   tl_layer(TL_PAGE);
-  fill_rect(frame, 0, 0, SCREEN_WIDTH, 16, FG_COLOR);
+  tl_grad(0, SCREEN_WIDTH, 0, 15, TL_NIB_GLOSS, 4);                     // Glossy bar
+  tl_grad(0, SCREEN_WIDTH, 15, 16, TL_NIB_EDGE, 1);                     // with an edge below
   render_tabbar(frame);
-  fill_rect(frame, 0, 16, SCREEN_WIDTH, SCREEN_HEIGHT - 16, BG_COLOR);
+  tl_grad(0, SCREEN_WIDTH, 16, SCREEN_HEIGHT, TL_NIB_BGGRAD, 5);        // Soft background gradient
   static const t_mrender_fn renderfns[] = {
     render_recent,
     render_browser,

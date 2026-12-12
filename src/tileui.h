@@ -55,6 +55,8 @@ unsigned tl_cur_layer(void);
 
 // Recording. Y ranges are [y0, y1), clip rows are [cy0, cy1).
 void tl_rect(int x0, int x1, int y0, int y1, unsigned color8);
+// Vertical gradient over the palette nibbles nib0 .. nib0 + shades - 1 (dithered between them).
+void tl_grad(int x0, int x1, int y0, int y1, unsigned nib0, unsigned shades);
 void tl_round(int x, int y, int w, int h, unsigned color8, bool top_only, int cy0, int cy1);
 void tl_rbox(int l, int r, int t, int b, unsigned outline8, int fill8, int cy0, int cy1);
 void tl_text(const char *s, int x, int y, unsigned skip, unsigned maxcols, unsigned rowmask, unsigned color8);

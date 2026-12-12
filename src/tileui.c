@@ -59,7 +59,7 @@ int tl_prof_lines(void) {
 #define SCREEN_STRIPS   20
 
 // ---- Commands ---------------------------------------------------------------------------------
-enum { TC_RECT = 0, TC_ROUND, TC_RBOX, TC_TEXT };
+enum { TC_RECT = 0, TC_ROUND, TC_RBOX, TC_TEXT, TC_GRAD };
 
 typedef struct {
   uint8_t type, layer;
@@ -157,6 +157,21 @@ void tl_rect(int x0, int x1, int y0, int y1, unsigned color8) {
     return;
   c->col = nibmap[color8 & 0xFF];
   c->col2 = 0;
+  c->x0 = x0; c->x1 = x1;
+  c->y0 = y0; c->y1 = y1;
+  c->hash = cmd_hash(c);
+}
+
+void tl_grad(int x0, int x1, int y0, int y1, unsigned nib0, unsigned shades) {
+  if (x0 < 0) x0 = 0;
+  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x1 <= x0 || y1 <= y0 || !shades)
+    return;
+  t_tcmd *c = newcmd(TC_GRAD, y0, y1);
+  if (!c)
+    return;
+  c->col = nib0;
+  c->col2 = shades;
   c->x0 = x0; c->x1 = x1;
   c->y0 = y0; c->y1 = y1;
   c->hash = cmd_hash(c);
@@ -298,6 +313,24 @@ static void raster_cmd(t_tcmd *c, int sy) {
     for (int y = ra; y < rb; y++)
       sb_span(y - sy, c->x0, c->x1, cw);
     break;
+  case TC_GRAD: {
+    // Shades col .. col + col2 - 1 from top to bottom, the steps are dithered (ordered 4x4).
+    static const uint8_t bayer4[4][4] = {
+      { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    const int h = c->y1 - c->y0;
+    const int steps = (c->col2 - 1) * 16;
+    for (int y = ra; y < rb; y++) {
+      const int pos = h > 1 ? (y - c->y0) * steps / (h - 1) : 0;
+      const unsigned idx = pos >> 4, frac = pos & 15;
+      uint32_t pat = 0;
+      for (unsigned x = 0; x < 8; x++) {
+        const unsigned n = c->col + idx + (bayer4[y & 3][x & 3] < frac ? 1 : 0);
+        pat |= n << (x * 4);
+      }
+      sb_span(y - sy, c->x0, c->x1, pat);
+    }
+    break;
+  }
   case TC_ROUND: {
     const int h = c->y1 - c->y0;
     for (int y = ra; y < rb; y++) {
