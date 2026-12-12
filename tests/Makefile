@@ -22,8 +22,17 @@ all:
 	$(CC) $(CFLAGS) $(MEMCHK_FLAGS) -o crc_test.bin crc_test.c ../src/crc.c
 	./crc_test.bin
 	lcov -c -d . -o crc_test.info
+	$(CC) $(CFLAGS) $(MEMCHK_FLAGS) -fsanitize=undefined -o txtview_test.bin txtview_test.c fatfs_stub.c ../src/txtview.c ../src/utf_util.c -I../
+	./txtview_test.bin
+	lcov -c -d . -o txtview_test.info
+	$(CC) $(CFLAGS) $(MEMCHK_FLAGS) -fsanitize=undefined -o txtchap_test.bin txtchap_test.c ../src/txtchap.c
+	./txtchap_test.bin
+	lcov -c -d . -o txtchap_test.info
+	$(CC) $(CFLAGS) $(MEMCHK_FLAGS) -fsanitize=undefined -o imgutil_test.bin imgutil_test.c ../src/imgutil.c
+	./imgutil_test.bin
+	lcov -c -d . -o imgutil_test.info
 
-	lcov -a cimpl_test.info -a util_test.info -a utf_util_test.info -a crc_test.info -a sha256_test.info -a cheats_test.info -o total.info
+	lcov -a cimpl_test.info -a util_test.info -a utf_util_test.info -a crc_test.info -a sha256_test.info -a cheats_test.info -a txtview_test.info -a txtchap_test.info -a imgutil_test.info -o total.info
 	rm -rf coverage/
 	genhtml -o coverage/ total.info
 
