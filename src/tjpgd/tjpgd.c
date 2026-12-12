@@ -833,7 +833,7 @@ JRESULT jd_mcu_output(
     const int CVACC = (sizeof(int) > 2) ? 1024 : 128;   /* Adaptive accuracy for both 16-/32-bit systems */
     unsigned int ix, iy, mx, my, rx, ry;
     int yy, cb, cr;
-    jd_yuv_t * py, * pc;
+    jd_yuv_t * py;
     uint8_t * pix;
     JRECT rect;
 
@@ -856,31 +856,57 @@ JRESULT jd_mcu_output(
     rect.bottom = y + ry - 1;
 
 
-    if(!JD_USE_SCALE || jd->scale != 3) {   /* Not for 1/8 scaling */
+    /* (superfw) Build the RGB MCU. The color offsets are worked out once per chroma sample, and
+       when shrinking each output pixel is the average of its square, converted once (this build
+       of TJpgDec had lost the shrinking step: the pixels came out of the wrong places) */
+    if(JD_FORMAT != 2) {
+        const unsigned int nby = (mx >> 3) * (my >> 3), sc = JD_USE_SCALE ? jd->scale : 0;
+        const unsigned int hx = mx >> 3, hy = my >> 3;              /* Luma pixels per chroma sample */
+        const jd_yuv_t * yb = jd->mcubuf, * cbb = yb + nby * 64;
         pix = (uint8_t *)jd->workbuf;
-
-        if(JD_FORMAT != 2) {    /* RGB output (build an RGB MCU from Y/C component) */
-            for(iy = 0; iy < my; iy++) {
-                pc = py = jd->mcubuf;
-                if(my == 16) {      /* Double block height? */
-                    pc += 64 * 4 + (iy >> 1) * 8;
-                    if(iy >= 8) py += 64;
-                }
-                else {              /* Single block height */
-                    pc += mx * 8 + iy * 8;
-                }
-                py += iy * 8;
-                for(ix = 0; ix < mx; ix++) {
-                    cb = pc[0] - 128;   /* Get Cb/Cr component and remove offset */
-                    cr = pc[64] - 128;
-                    if(mx == 16) {                  /* Double block width? */
-                        if(ix == 8) py += 64 - 8;   /* Jump to next block if double block height */
-                        pc += ix & 1;               /* Step forward chroma pointer every two pixels */
+        if(!sc) {
+            for(unsigned int cy = 0; cy < 8; cy++) {
+                for(unsigned int cx = 0; cx < 8; cx++) {
+                    cb = cbb[cy * 8 + cx] - 128;
+                    cr = cbb[64 + cy * 8 + cx] - 128;
+                    const int ob = ((int)(1.772 * CVACC) * cb) / CVACC;
+                    const int og = ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC;
+                    const int orr = ((int)(1.402 * CVACC) * cr) / CVACC;
+                    for(iy = cy * hy; iy < cy * hy + hy; iy++) {
+                        uint8_t * o = pix + (iy * mx + cx * hx) * 3;
+                        py = (jd_yuv_t *)yb + ((iy >> 3) * hx) * 64 + (iy & 7) * 8;
+                        for(ix = cx * hx; ix < cx * hx + hx; ix++) {
+                            yy = py[(ix >> 3) * 64 + (ix & 7)];
+                            *o++ = BYTECLIP(yy + ob);
+                            *o++ = BYTECLIP(yy - og);
+                            *o++ = BYTECLIP(yy + orr);
+                        }
                     }
-                    else {                          /* Single block width */
-                        pc++;                       /* Step forward chroma pointer every pixel */
+                }
+            }
+        }
+        else {
+            const unsigned int w = 1u << sc, ow = mx >> sc, oh = my >> sc;
+            const unsigned int cw = (w * 8) / mx ? (w * 8) / mx : 1, ch = (w * 8) / my ? (w * 8) / my : 1;
+            const unsigned int csh = __builtin_ctz(cw * ch);              /* (powers of 2) */
+            for(unsigned int oy = 0; oy < oh; oy++) {
+                for(unsigned int ox = 0; ox < ow; ox++) {
+                    int ys = 0, cbs = 0, crs = 0;
+                    for(iy = oy * w; iy < oy * w + w; iy++) {
+                        py = (jd_yuv_t *)yb + ((iy >> 3) * hx) * 64 + (iy & 7) * 8;
+                        for(ix = ox * w; ix < ox * w + w; ix++)
+                            ys += py[(ix >> 3) * 64 + (ix & 7)];
                     }
-                    yy = *py++;         /* Get Y component */
+                    const unsigned int cx0 = (ox * w * 8) >> (mx >> 4 ? 4 : 3), cy0 = (oy * w * 8) >> (my >> 4 ? 4 : 3);
+                    for(unsigned int cy = cy0; cy < cy0 + ch; cy++) {
+                        for(unsigned int cx = cx0; cx < cx0 + cw; cx++) {
+                            cbs += cbb[cy * 8 + cx];
+                            crs += cbb[64 + cy * 8 + cx];
+                        }
+                    }
+                    yy = ys >> (sc * 2);
+                    cb = (cbs >> csh) - 128;
+                    cr = (crs >> csh) - 128;
                     *pix++ = /*B*/ BYTECLIP(yy + ((int)(1.772 * CVACC) * cb) / CVACC);
                     *pix++ = /*G*/ BYTECLIP(yy - ((int)(0.344 * CVACC) * cb + (int)(0.714 * CVACC) * cr) / CVACC);
                     *pix++ = /*R*/ BYTECLIP(yy + ((int)(1.402 * CVACC) * cr) / CVACC);
