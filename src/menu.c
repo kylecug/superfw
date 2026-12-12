@@ -123,6 +123,10 @@ static unsigned anim_frames = 1;                   // Frames since the last rend
 // Set while rendering whenever something still moves (animations, fades, scrolling text...): the
 // next frame has to be rendered even if no key is pressed. Otherwise the screen can stay as is.
 static bool render_busy = false;
+// Image viewer, going to the next picture: BG2 offset (pixels, the picture moves left when it is
+// positive) and how dark it is (BLDY)
+static int img_bgx;
+static unsigned img_dark, img_dark_on;    // (img_dark_on: the value on screen)
 static int clip_y0 = 0, clip_y1 = SCREEN_HEIGHT;   // Vertical clip of fill_rect and the text helpers
 
 // The menu is drawn with tiles (mode 0, see tileui.h) except for the text reader and the image
@@ -3815,6 +3819,9 @@ static void update_effects(void) {
     REG_BLDCNT = 0x3F44;
     REG_BLDALPHA = dim_alpha[dim_level];
     REG_WINOUT = 0x0034;
+  } else if (img_dark || img_dark_on) {
+    REG_BLDCNT = 0x00C4;     // (image viewer: BG2 darkened, menu_flip sets how much)
+    REG_WINOUT = 0x0034;
   } else {
     REG_BLDCNT = 0x1F40;
     REG_BLDALPHA = 0x0808;
@@ -4053,7 +4060,10 @@ extern const uint16_t keyrep;
 // Runs from the main loop between frames. Looks up the information and cover of the selected
 // entry once the cursor rests (the D-pad let go, then a few frames). Returns true when the screen
 // has to be redrawn.
+static bool img_background(void);
 bool menu_background(void) {
+  if (img_background())
+    return true;
   // Text reader auto page turn
   if (spop.pop_num == POPUP_TEXT && txt_auto && !tmenu.open && !spop.alert_msg &&
       frame_count - txt_autot >= txt_auto_s[txt_auto] * 60U) {
@@ -4884,11 +4894,19 @@ static void render_txt_menu(volatile uint8_t *frame) {
 #define IMG_LUT       ((volatile uint16_t*)(TXT_BUF + 0x500000))     // BGR555 -> palette number + 1
 #define IMG_SCR       ((volatile uint8_t*)(TXT_BUF + 0x510000))      // The 240x160 screen (palette numbers)
 #define IMG_SAVED     ((volatile uint16_t*)(TXT_BUF + 0x520000))     // The palette of the menu
+#define IMG_P8        ((volatile uint8_t*)(TXT_BUF + 0x530000))      // Original size: the picture in palette numbers
 #define IMG_PAL0      20
 #define IMG_NPAL      219
 #define IMG_BORDER    239
 #define IMG_PAN       32                                             // Pixels per press when panning
 #define IMG_OVL       150                                            // Frames the info bar stays
+#define IMG_SL_OUT    8                                              // Frames: the picture slides out
+#define IMG_SL_IN     14                                             // Frames: the next one slides in
+#define IMG_BOUNCE    12                                             // Frames: there is no other picture
+
+// Going to the next picture, the one on screen slides out and the next one slides in (moving BG2
+// with the hardware, so it costs nothing) while they are darkened a bit (BLDY).
+static uint32_t img_fkey[2];     // What each frame buffer shows (original size), 0: redraw it
 
 static struct {
   char path[MAX_FN_LEN];
@@ -4902,6 +4920,11 @@ static struct {
   unsigned w1, h1;               // Decoded size (turned)
   unsigned vx, vy;               // Top left of the part on screen (original size)
   unsigned idx, tot, ovl;        // Place in the folder, frames left of the info bar
+  unsigned ps;                   // Row stride of IMG_P8
+  bool p8;                       // Original size: IMG_P8 holds the picture
+  t_anim ax, ay;                 // Original size: where the view glides to (1/16 pixels)
+  int sdir;                      // Slide: -1 / 1 previous / next picture
+  unsigned sph, st;              // Slide: 1 out, 2 loading, 3 in, 4 bounce; frames into it
   uint16_t pal[IMG_NPAL];
   uint16_t src[256];             // Palette of the file
   uint16_t row16[240];
@@ -5099,6 +5122,39 @@ SIZE_OPT static void img_blit(void) {
   }
 }
 
+// Original size: the whole picture to palette numbers, so moving around only copies (the dither
+// follows the picture, it moves with it)
+SIZE_OPT static void img_conv(void) {
+  const unsigned w1 = img.w1;
+  img.ps = (w1 + 1) & ~1u;
+  for (unsigned y = 0; y < img.h1; y++)
+    for (unsigned x0 = 0; x0 < w1; x0 += SCREEN_WIDTH) {
+      const unsigned n = MIN((unsigned)SCREEN_WIDTH, w1 - x0);
+      dma_memcpy16(img.row16, (const void*)&IMG_RGB[y * w1 + x0], n);
+      for (unsigned x = 0; x < n; x++) {
+        const unsigned c = img.row16[x];
+        img.row8[x] = img.exact ? IMG_PAL0 + IMG_LUT[c] - 1 : img_dith(c, x0 + x, y);
+      }
+      if (n & 1)
+        img.row8[n] = IMG_BORDER;
+      dma_memcpy16(&IMG_P8[y * img.ps + x0], img.row8, (n + 1) / 2);
+    }
+}
+
+// The largest left/top of the view (original size)
+static unsigned img_maxvx(void) { return img.w1 > SCREEN_WIDTH ? img.w1 - SCREEN_WIDTH : 0; }
+static unsigned img_maxvy(void) { return img.h1 > SCREEN_HEIGHT ? img.h1 - SCREEN_HEIGHT : 0; }
+
+// Original size: the view at vx, vy from IMG_P8
+static void img_show8(volatile uint8_t *frame) {
+  const unsigned vw = MIN(img.w1, (unsigned)SCREEN_WIDTH), vh = MIN(img.h1, (unsigned)SCREEN_HEIGHT);
+  const unsigned ox = (SCREEN_WIDTH - vw) / 2, oy = (SCREEN_HEIGHT - vh) / 2;
+  if (vw < SCREEN_WIDTH || vh < SCREEN_HEIGHT)
+    dma_memset16(frame, dup8(IMG_BORDER), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+  for (unsigned y = 0; y < vh; y++)
+    cv_run(&frame[(oy + y) * SCREEN_WIDTH], ox, &IMG_P8[(img.vy + y) * img.ps + img.vx], vw);
+}
+
 static void img_palette(bool show) {
   txt_mem(true);
   for (unsigned i = IMG_PAL0; i <= IMG_BORDER; i++) {
@@ -5137,6 +5193,9 @@ static int img_where(void) {
 }
 
 static void image_close(void) {
+  img.sph = 0;
+  img_bgx = 0;
+  img_dark = 0;
   if (img.shown)
     img_palette(false);
   img.shown = false;
@@ -5160,9 +5219,17 @@ static bool image_decode(void) {
       img.vy = img.h1 / 2;
       img.vx = img.vx > SCREEN_WIDTH / 2 ? img.vx - SCREEN_WIDTH / 2 : 0;
       img.vy = img.vy > SCREEN_HEIGHT / 2 ? img.vy - SCREEN_HEIGHT / 2 : 0;
-    } else
+      img.vx = MIN(img.vx, img_maxvx());
+      img.vy = MIN(img.vy, img_maxvy());
+      anim_snap(&img.ax, img.vx * 16);
+      anim_snap(&img.ay, img.vy * 16);
+      img_conv();
+    } else {
       img.vx = img.vy = 0;
-    img_blit();
+      img_blit();
+    }
+    img.p8 = img.orig;
+    img_fkey[0] = img_fkey[1] = 0;
   }
   txt_mem(false);
   return ok;
@@ -5212,6 +5279,7 @@ static void image_show(const char *fn) {
 }
 
 static void image_open(const char *fn) {
+  img.sph = 0;
   img.rot = 0;
   img.orig = false;
   img.help = false;
@@ -5250,9 +5318,83 @@ static void image_redo(void) {
   spop.anim = 0;
 }
 
+// The slide to the next picture: where the picture is (BG2) and how dark
+static void img_slide_step(void) {
+  img_bgx = 0;
+  img_dark = 0;
+  if (!img.sph)
+    return;
+  render_busy = true;
+  img.st += MIN(anim_frames, 2);
+  if (img.sph == 1) {                    // Leaves (eases in)
+    const int t = MIN(img.st, (unsigned)IMG_SL_OUT);
+    img_bgx = img.sdir * SCREEN_WIDTH * t * t / (IMG_SL_OUT * IMG_SL_OUT);
+    img_dark = 6 * t / IMG_SL_OUT;
+    if (t >= IMG_SL_OUT)
+      img.sph = 2;                       // (menu_background loads the next one)
+  } else if (img.sph == 3) {             // Comes in from the other side (eases out)
+    const int r = IMG_SL_IN - (int)MIN(img.st, (unsigned)IMG_SL_IN);
+    img_bgx = -img.sdir * SCREEN_WIDTH * r * r * r / (IMG_SL_IN * IMG_SL_IN * IMG_SL_IN);
+    img_dark = 6 * r / IMG_SL_IN;
+    if (!r)
+      img.sph = 0;
+  } else if (img.sph == 4) {             // Nudges and comes back: nothing else to show
+    const int t = MIN(img.st, (unsigned)IMG_BOUNCE);
+    img_bgx = img.sdir * 16 * 4 * t * (IMG_BOUNCE - t) / (IMG_BOUNCE * IMG_BOUNCE);
+    if (t >= IMG_BOUNCE)
+      img.sph = 0;
+  }
+}
+
+// Starts going to the previous (dir < 0) or next picture
+static void img_slide(int dir) {
+  img.sdir = dir;
+  img.st = 0;
+  if (!ui_anim)
+    image_nav(dir);
+  else
+    img.sph = img.tot > 1 ? 1 : 4;
+}
+
+// The picture slid out: loads the next one (the screen stays black, but for "loading"), then it
+// slides in
+static void img_slide_load(void) {
+  image_nav(img.sdir);
+  img.st = 0;
+  img.sph = spop.pop_num == POPUP_IMAGE ? 3 : 0;
+  img_fkey[0] = img_fkey[1] = 0;
+}
+
+static bool img_background(void) {
+  if (spop.pop_num != POPUP_IMAGE || img.sph != 2)
+    return false;
+  img_slide_load();
+  return true;
+}
+
 static void render_image_popup(volatile uint8_t *frame) {
+  img_slide_step();
+  if (img.sph == 2) {
+    dma_memset16(frame, dup8(IMG_BORDER), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+    img_fkey[framen] = 0;
+    return;
+  }
   txt_mem(true);
-  dma_memcpy16(frame, (const void*)IMG_SCR, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+  if (img.p8) {
+    // Original size: the view glides (even positions while it moves: the copies stay fast)
+    anim_step(&img.ax);
+    anim_step(&img.ay);
+    int vx = (img.ax.cur + 8) >> 4, vy = (img.ay.cur + 8) >> 4;
+    if (img.ax.cur != img.ax.tgt && (vx & 1))
+      vx += img.ax.tgt > img.ax.cur ? 1 : -1;
+    img.vx = MIN((unsigned)MAX(vx, 0), img_maxvx());
+    img.vy = MIN((unsigned)MAX(vy, 0), img_maxvy());
+    const uint32_t key = 1 + img.vx + (img.vy << 15);
+    if (img_fkey[framen] != key)
+      img_show8(frame);
+    img_fkey[framen] = key;
+  } else
+    dma_memcpy16(frame, (const void*)IMG_SCR, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
   txt_mem(false);
   if (img.ovl) {
     img.ovl = img.ovl > anim_frames ? img.ovl - anim_frames : 0;
@@ -5260,6 +5402,7 @@ static void render_image_popup(volatile uint8_t *frame) {
   }
   if (!img.ovl && !img.help)
     return;
+  img_fkey[framen] = 0;           // (the bars cover the picture)
 
   // Info bar on top, key hints at the bottom (drawn with the page of the reader at 0 degrees)
   const uint8_t rot = txt_rot;
@@ -5289,6 +5432,8 @@ static void render_image_popup(volatile uint8_t *frame) {
 // START: key hints. D-pad: left/right previous/next picture, in original size it moves around.
 static void keypress_popup_image(unsigned newkeys) {
   const unsigned dirs = KEY_BUTTUP | KEY_BUTTDOWN | KEY_BUTTLEFT | KEY_BUTTRIGHT;
+  if (img.sph)
+    return;                       // (going to the next picture)
   if (newkeys & KEY_BUTTSTA) {
     img.help = !img.help;
     img.ovl = img.help ? 0 : IMG_OVL;
@@ -5303,23 +5448,24 @@ static void keypress_popup_image(unsigned newkeys) {
   }
   else if (newkeys & (KEY_BUTTL | KEY_BUTTR) || (!img.orig && (newkeys & dirs))) {
     if (newkeys & (KEY_BUTTLEFT | KEY_BUTTL))
-      image_nav(-1);
+      img_slide(-1);
     else if (newkeys & (KEY_BUTTRIGHT | KEY_BUTTR))
-      image_nav(1);
+      img_slide(1);
   }
   else if (img.orig && (newkeys & dirs)) {
-    const unsigned s = IMG_PAN;
+    // (it glides there, a held key keeps it going)
+    const int s = IMG_PAN * 16;
+    int x = img.ax.tgt, y = img.ay.tgt;
     if (newkeys & KEY_BUTTLEFT)
-      img.vx = img.vx > s ? img.vx - s : 0;
+      x -= s;
     else if (newkeys & KEY_BUTTRIGHT)
-      img.vx += s;
+      x += s;
     if (newkeys & KEY_BUTTUP)
-      img.vy = img.vy > s ? img.vy - s : 0;
+      y -= s;
     else if (newkeys & KEY_BUTTDOWN)
-      img.vy += s;
-    txt_mem(true);
-    img_blit();
-    txt_mem(false);
+      y += s;
+    anim_to(&img.ax, MAX(0, MIN(x, (int)img_maxvx() * 16)));
+    anim_to(&img.ay, MAX(0, MIN(y, (int)img_maxvy() * 16)));
   }
 }
 
@@ -5773,7 +5919,7 @@ void menu_render(unsigned fcnt) {
 
   // Window 1 hides the page sprites (selection bars, icons) behind the START window.
   const int wtop = SW_TOP + win_slide.cur / 16;
-  REG_WININ = 0x0404;      // Only BG2 inside the windows (hides the page sprites)
+  REG_WININ = (img_dark || img_dark_on) ? 0x3434 : 0x0404;  // Only BG2 inside the windows (hides the page sprites)
   if (spop.rtcpop.callback) {
     REG_WIN1H = RT_R | (RT_L << 8);
     REG_WIN1V = RT_B | (RT_T << 8);
@@ -5888,6 +6034,18 @@ void menu_flip() {
     MEM_OAM[i*4+2] = fobjs[i].tn + 512;    // OBJ numbers start at 512 for Mode 4
   }
   dma_memset16(&MEM_OAM[objnum*4], 0, 256 - objnum*2);  // Clear unused objects
+  REG_BG2X = spop.pop_num == POPUP_IMAGE ? (uint32_t)(img_bgx << 8) : 0;
+  // (BG2 darkened, everywhere: in and out of the windows. The render that comes next leaves the
+  // setup as it is while the frame on screen still uses it, it would change in the middle of it)
+  if (spop.pop_num != POPUP_IMAGE)
+    img_dark = 0;
+  if (img_dark || img_dark_on) {
+    REG_BLDCNT = 0x00C4;
+    REG_BLDY = img_dark;
+    REG_WININ = 0x3434;
+    REG_WINOUT = 0x0034;
+  }
+  img_dark_on = img_dark;
   REG_DISPCNT = DISPCNT_BITMAP | (framen << 4);
   framen ^= 1;
 }
