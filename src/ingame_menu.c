@@ -1225,11 +1225,32 @@ static unsigned guide_rows(void) {
 // (the buffers live in EWRAM, IWRAM is tiny)
 #define EWRAM_BUF   __attribute__((section(".ewram")))
 static FIL guide_fd EWRAM_BUF;
-static uint8_t guide_win[1024] EWRAM_BUF;                    // Window of the file
+// Window of the file (in the box strip of the image guide: the two are never open at once)
+#define IMG_OVW      72
+#define IMG_OVH      16
+static uint8_t img_strip[IMG_OVH][IMG_OVW] EWRAM_BUF __attribute__((aligned(4)));
+#define GUIDE_WIN    1024
+#define guide_win    ((uint8_t*)img_strip)
+_Static_assert(sizeof(img_strip) >= GUIDE_WIN, "The guide window does not fit");
 static unsigned guide_woff, guide_wlen;
 static unsigned guide_start, guide_top, guide_next;
 static unsigned guide_lstart[GUIDE_ROWS] EWRAM_BUF;          // Start of each line on screen
 static char guide_lines[GUIDE_ROWS][TXT_LINE_MAX] EWRAM_BUF;
+// Moves glide: the lines on screen before the last move are kept, the new ones are drawn guide_off
+// pixels below their place (above if negative) and the offset goes to 0. The old lines are drawn
+// guide_oldk rows above the new ones (below if negative), only where no new line is.
+// (the old lines live in the row buffer of the image guide: the two are never open at once)
+#define IMG_ROW_MAX  2048
+static uint8_t img_row[IMG_ROW_MAX] EWRAM_BUF __attribute__((aligned(4)));
+#define guide_old ((char (*)[TXT_LINE_MAX])img_row)
+_Static_assert(sizeof(guide_lines) <= IMG_ROW_MAX, "The old guide lines do not fit");
+static int guide_off, guide_oldk;
+// The frame buffers keep the guide between frames: each one has the text at some offset (it is
+// moved to the new one by copying the other buffer, only the rows coming into view are drawn),
+// and the percentage of its top line. GUIDE_NONE: to be drawn whole.
+#define GUIDE_NONE   0x40000000
+static int guide_fbo[2] = { GUIDE_NONE, GUIDE_NONE };
+static unsigned guide_fbp[2];
 
 // The SD card interface is only mapped while the file is read: it takes the high 16MB of the
 // ROM address space, where the font may live (it follows the game ROM), and measuring or drawing
@@ -1237,11 +1258,11 @@ static char guide_lines[GUIDE_ROWS][TXT_LINE_MAX] EWRAM_BUF;
 static int guide_getb(unsigned off) {
   if (off - guide_woff >= guide_wlen) {
     // Reload the window around off (more before it when going backwards)
-    const unsigned back = off < guide_woff ? sizeof(guide_win) - 128 : 128;
+    const unsigned back = off < guide_woff ? GUIDE_WIN - 128 : 128;
     const unsigned base = off > back ? off - back : 0;
     UINT rd = 0;
     set_supercard_mode(MAPPED_SDRAM, true, true);
-    if (FR_OK != f_lseek(&guide_fd, base) || FR_OK != f_read(&guide_fd, guide_win, sizeof(guide_win), &rd))
+    if (FR_OK != f_lseek(&guide_fd, base) || FR_OK != f_read(&guide_fd, guide_win, GUIDE_WIN, &rd))
       rd = 0;
     set_supercard_mode(MAPPED_SDRAM, true, false);
     guide_woff = base;
@@ -1282,7 +1303,7 @@ bool action_guide_menu() {
     return false;
   }
   UINT rd = 0;
-  if (FR_OK != f_read(&guide_fd, guide_win, sizeof(guide_win), &rd))
+  if (FR_OK != f_read(&guide_fd, guide_win, GUIDE_WIN, &rd))
     rd = 0;
   // UTF-16 (BOM) or GBK: the firmware menu converts it
   if ((rd >= 2 && ((guide_win[0] == 0xFF && guide_win[1] == 0xFE) || (guide_win[0] == 0xFE && guide_win[1] == 0xFF))) ||
@@ -1308,6 +1329,8 @@ bool action_guide_menu() {
   submenu = MenuGuide;
   copt = 0;
   guide_layout();
+  guide_off = 0;
+  guide_fbo[0] = guide_fbo[1] = GUIDE_NONE;
   return false;
 }
 
@@ -1339,20 +1362,24 @@ void guidekey(uint16_t keyp) {
   }
   guide_moved = vframes;
   set_supercard_mode(MAPPED_SDRAM, true, false);
+  int k = 0;                       // Rows the text moves up (down if negative)
   if (keyp & KEY_BUTTDOWN) {
     if (guide_next < guide_src.len && rows > 1)
       guide_top = guide_lstart[1];
+    k = 1;
   }
   else if (keyp & KEY_BUTTUP) {
     if (guide_top > guide_start)
       guide_top = guide_prev(guide_top);
+    k = -1;
   }
   else if (keyp & KEY_BUTTRIGHT) {
     if (guide_next < guide_src.len)
       guide_top = guide_next;
+    k = rows;
   }
   else if (keyp & KEY_BUTTLEFT) {
-    for (unsigned i = 0; i < rows && guide_top > guide_start; i++)
+    for (unsigned i = 0; i < rows && guide_top > guide_start; i++, k--)
       guide_top = guide_prev(guide_top);
   }
   else if (keyp & (KEY_BUTTL | KEY_BUTTR)) {
@@ -1361,25 +1388,123 @@ void guidekey(uint16_t keyp) {
                                     : MIN(guide_top + step, len ? len - 1 : 0);
     t = txt_para_start(&guide_src, t, 4096);
     guide_top = MAX(guide_start, t);
+    k = (keyp & KEY_BUTTL) ? -(int)rows : (int)rows;    // (another part of the text: a page away)
   }
-  if (guide_top != old)
+  if (guide_top != old) {
+    // (the offsets are counted from the new lines: what is on screen stays where it is, and a
+    // move while the previous one glides goes on from there)
+    memcpy(guide_old, guide_lines, sizeof(guide_lines));
     guide_layout();
+    guide_oldk = k;
+    const int d = k * (int)row_h;
+    if (keyp & (KEY_BUTTL | KEY_BUTTR)) {
+      // Another part of the text: what is on screen is not next to it, the glide starts with the
+      // old lines in place (the frame buffers do not have them all, they are drawn again)
+      guide_off = (menu_anim_speed & IGM_NO_ANIM) ? 0 : d;
+      guide_fbo[0] = guide_fbo[1] = GUIDE_NONE;
+    } else {
+      guide_off = (menu_anim_speed & IGM_NO_ANIM) ? 0 : guide_off + d;
+      for (unsigned i = 0; i < 2; i++)
+        if (guide_fbo[i] != GUIDE_NONE)
+          guide_fbo[i] += d;
+    }
+  }
+}
+
+// One line of the guide at y, only its glyph rows in [clip0, clip1) and in its own row (a glyph
+// reaching into the next row would be left there when the text moves)
+static void guide_row(const char *t, uint8_t *fb, int y, int clip0, int clip1) {
+  if (y + (int)row_h <= clip0 || y >= clip1 || !t[0])
+    return;
+  unsigned m = 0;
+  for (int j = 0; j < (int)row_h; j++)
+    if (y + j >= clip0 && y + j < clip1)
+      m |= 1U << j;
+  font_row_mask = m;
+  draw_text(t, fb, GUIDE_X, y, HI_COLOR);
+  font_row_mask = 0xFFFF;
+}
+
+// Rows [y0, y1) of fb: cleared / copied from the same rows of src (n rows below them)
+static void guide_clr(uint8_t *fb, int y0, int y1) {
+  const unsigned n = (y1 - y0) * SCREEN_WIDTH, f = n & ~255U;
+  uint32_t *p = (uint32_t*)&fb[y0 * SCREEN_WIDTH];
+  if (f)
+    fast_mem_clr_256(p, dup16(dup8(BG_COLOR)), f);
+  memory_set16((uint16_t*)&p[f / 4], dup8(BG_COLOR), (n - f) / 2);
+}
+static void guide_cpy(uint8_t *fb, const uint8_t *src, int y0, int y1, int n) {
+  const unsigned c = (y1 - y0) * SCREEN_WIDTH, f = c & ~255U;
+  uint32_t *p = (uint32_t*)&fb[y0 * SCREEN_WIDTH];
+  const uint32_t *q = (const uint32_t*)&src[(y0 + n) * SCREEN_WIDTH];
+  if (f)
+    fast_mem_cpy_256(p, q, f);
+  memory_copy32(&p[f / 4], &q[f / 4], (c - f) / 4);
+}
+
+// The guide lines (new and old) that fall in rows [clip0, clip1), on a cleared background
+static void guide_rows_in(uint8_t *fb, int clip0, int clip1) {
+  const int rows = guide_rows(), ty0 = GUIDE_TOP - bar_dy, rh = row_h;
+  guide_clr(fb, clip0, clip1);
+  for (int i = 0; i < rows; i++)
+    guide_row(guide_lines[i], fb, ty0 + rh * i + guide_off, clip0, clip1);
+  if (guide_off) {
+    for (int j = 0; j < rows; j++) {
+      const int p = j - guide_oldk;    // (row of the old line, counted from the new top line)
+      if (p < 0 || p >= rows)
+        guide_row(guide_old[j], fb, ty0 + rh * p + guide_off, clip0, clip1);
+    }
+  }
 }
 
 void draw_guide_menu(uint8_t *fb, unsigned framen) {
-  // Top line: file name and position (instead of the logo), a line below them
-  char pct[8];
-  const unsigned span = guide_src.len > guide_start ? guide_src.len - guide_start : 1;
-  npf_snprintf(pct, sizeof(pct), "%u%%", txt_percent(guide_top - guide_start, span));
-  const unsigned pw = font_width(pct);
-  draw_text_ovf(file_basename(guide_txt), fb, GUIDE_X, 0, SCREEN_WIDTH - GUIDE_X - 10 - pw, HI_COLOR);
-  draw_text(pct, fb, SCREEN_WIDTH - GUIDE_X - pw, 0, HI_COLOR);
-  hspan(fb, 15, 4, SCREEN_WIDTH - 4, FG_COLOR);
-
-  const unsigned rows = guide_rows(), ty0 = GUIDE_TOP - bar_dy;
-  for (unsigned i = 0; i < rows; i++)
-    draw_text(guide_lines[i], fb, GUIDE_X, ty0 + row_h * i, HI_COLOR);
   selbarpos = NOSELBAR;
+  const int ty0 = GUIDE_TOP - bar_dy, rh = row_h;
+  // A pop-up message over it: everything is drawn again once it goes
+  if (popup.msg)
+    guide_fbo[0] = guide_fbo[1] = GUIDE_NONE;
+
+  // The glide: a quarter of the way each frame, at least a row in REPEAT_RATE frames (a held key
+  // scrolls evenly)
+  const int minstep = (rh + REPEAT_RATE - 1) / REPEAT_RATE;
+  for (unsigned f = 0; f < anim_el && guide_off; f++) {
+    const int a = guide_off < 0 ? -guide_off : guide_off;
+    const int d = MIN(a, MAX(minstep, a * 5 / 16));
+    guide_off += guide_off < 0 ? d : -d;
+  }
+
+  // Top line: file name and position (instead of the logo), a line below them
+  const unsigned span = guide_src.len > guide_start ? guide_src.len - guide_start : 1;
+  const unsigned pc = txt_percent(guide_top - guide_start, span);
+  if (guide_fbo[framen] == GUIDE_NONE || guide_fbp[framen] != pc) {
+    char pct[8];
+    npf_snprintf(pct, sizeof(pct), "%u%%", pc);
+    const unsigned pw = font_width(pct);
+    guide_clr(fb, 0, ty0);
+    draw_text_ovf(file_basename(guide_txt), fb, GUIDE_X, 0, SCREEN_WIDTH - GUIDE_X - 10 - pw, HI_COLOR);
+    draw_text(pct, fb, SCREEN_WIDTH - GUIDE_X - pw, 0, HI_COLOR);
+    hspan(fb, 15, 4, SCREEN_WIDTH - 4, FG_COLOR);
+    guide_fbp[framen] = pc;
+  }
+
+  // The text: the frame on screen moved by n rows (positive: up), the rows it leaves drawn
+  const int fo = guide_fbo[framen ^ 1], n = fo - guide_off;
+  if (guide_fbo[framen] == guide_off)
+    ;                                   // (already there)
+  else if (fo == GUIDE_NONE || n >= SCREEN_HEIGHT - ty0 || -n >= SCREEN_HEIGHT - ty0)
+    guide_rows_in(fb, ty0, SCREEN_HEIGHT);
+  else {
+    const uint8_t *src = (const uint8_t*)&MEM_VRAM_U8[0xA000 * (framen ^ 1)];
+    if (n > 0) {
+      guide_cpy(fb, src, ty0, SCREEN_HEIGHT - n, n);
+      guide_rows_in(fb, SCREEN_HEIGHT - n, SCREEN_HEIGHT);
+    } else if (n < 0) {
+      guide_cpy(fb, src, ty0 - n, SCREEN_HEIGHT, n);
+      guide_rows_in(fb, ty0, ty0 - n);
+    } else
+      guide_cpy(fb, src, ty0, SCREEN_HEIGHT, 0);
+  }
+  guide_fbo[framen] = guide_off;
 }
 
 const menu_action_fn guideacts[] = {
@@ -1395,15 +1520,13 @@ const menu_action_fn guideacts[] = {
 // Left/right (or L/R) show the previous/next one.
 #define IMG_MAXN     64
 #define IMG_NAMELEN  32
-#define IMG_ROW_MAX  2048
 #define IMG_MAXW     640
 static char img_names[IMG_MAXN][IMG_NAMELEN] EWRAM_BUF;
 static char img_dir[256] EWRAM_BUF;
 static char img_path[256 + IMG_NAMELEN] EWRAM_BUF;
 static DIR img_dd EWRAM_BUF;
 static FILINFO img_fno EWRAM_BUF;
-static FIL img_fd EWRAM_BUF;
-static uint8_t img_row[IMG_ROW_MAX] EWRAM_BUF __attribute__((aligned(4)));
+#define img_fd guide_fd                 // (the text guide is closed while pictures show)
 static uint8_t img_out[SCREEN_WIDTH] EWRAM_BUF __attribute__((aligned(4)));
 static uint16_t img_pal[256] EWRAM_BUF;
 static unsigned img_cnt, img_cur;
@@ -1413,10 +1536,7 @@ static uint8_t *cur_fb;                 // The frame buffer being drawn (the loo
 // The "3/14" box in the top right corner shows for a moment after a picture appears; what is
 // under it is kept to put it back
 #define IMG_OVX      168
-#define IMG_OVW      72
-#define IMG_OVH      16
 #define IMG_OVFRAMES 90
-static uint8_t img_strip[IMG_OVH][IMG_OVW] EWRAM_BUF __attribute__((aligned(4)));
 static unsigned img_ovl, img_restore;   // Frames left of the box, frames left to put the picture back
 static uint8_t img_dark, img_light;     // Darkest and lightest colors of the picture
 // Pictures bigger than the screen open at original size, A goes 1:1 -> 2x -> the whole picture (shrunk
@@ -1424,6 +1544,19 @@ static uint8_t img_dark, img_light;     // Darkest and lightest colors of the pi
 static unsigned img_zoom;               // 0: fit, 1: original size, 2: double size
 static unsigned img_vx, img_vy;         // Top left of the part on screen
 #define IMG_PAN      16
+// Another picture slides in: the one on screen slides out and fades to black, the new one is read
+// meanwhile (black screen), then it slides in from the other side and lights up. Only the hardware
+// moves (BG2 reference point and brightness): the pictures are not redrawn for it. With a single
+// picture it nudges and comes back.
+#define IMG_SL_OUT    8
+#define IMG_SL_IN    12
+#define IMG_BOUNCE   12
+static unsigned img_sph, img_st;        // Phase (1 out, 2 read, 3 in, 4 nudge), frames into it
+static int img_sdir;                    // +1: the next picture, -1: the previous one
+static int img_bgx;                     // Picture X shift (pixels, positive: moved left)
+static unsigned img_bldy;               // Darkening (0..16)
+#define IMG_BLK_TILE 640                // 64x64 256-color sprite, all color 255 of the OBJ palette
+#define IMG_BLK_OAM   16                // (after the selection bar)
 
 static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
   return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
@@ -1635,6 +1768,8 @@ bool action_images_menu() {
     return false;
   }
   img_dup = true;
+  img_sph = 0;
+  img_bgx = img_bldy = 0;
   submenu = MenuImage;
   copt = 0;
   selbarpos = NOSELBAR;
@@ -1653,6 +1788,7 @@ static bool img_go(unsigned n, bool fresh) {
   return ok;
 }
 
+static void img_next(int dir);
 // Left/right (L/R): the previous/next picture. At original size the D-pad moves around instead.
 void imagekey(uint16_t keyp) {
   if (img_zoom && (keyp & DIR_KEYS)) {
@@ -1671,8 +1807,23 @@ void imagekey(uint16_t keyp) {
     return;
   }
   const int dir = (keyp & (KEY_BUTTLEFT | KEY_BUTTL)) ? -1 : (keyp & (KEY_BUTTRIGHT | KEY_BUTTR)) ? 1 : 0;
-  if (!dir || img_cnt < 2)
+  if (!dir || img_sph)
     return;
+  if (!(menu_anim_speed & IGM_NO_ANIM)) {
+    fast_mem_clr_256((void*)&MEM_VRAM_U8[0x10000 + IMG_BLK_TILE * 32], 0xFFFFFFFF, 64 * 64);
+    MEM_PALETTE[256 + 255] = 0;
+    img_sdir = dir;
+    img_sph = img_cnt < 2 ? 4 : 1;
+    img_st = 0;
+    return;
+  }
+  if (img_cnt < 2)
+    return;
+  img_next(dir);
+}
+
+// Reads the previous/next picture (into the frame buffer being drawn)
+static void img_next(int dir) {
   const unsigned n = (img_cur + img_cnt + dir) % img_cnt;
   set_supercard_mode(MAPPED_SDRAM, true, true);
   if (img_go(n, true)) {
@@ -1680,6 +1831,61 @@ void imagekey(uint16_t keyp) {
     img_pos_save(img_dir, n);
   }
   set_supercard_mode(MAPPED_SDRAM, true, false);
+}
+
+// The slide, a step per frame (the registers are set when the frame is shown, img_regs)
+static void img_slide_step(void) {
+  if (!img_sph)
+    return;
+  img_st += anim_el;
+  if (img_sph == 1) {
+    const unsigned t = MIN(img_st, IMG_SL_OUT);
+    img_bgx = img_sdir * (int)(240 * t * t / (IMG_SL_OUT * IMG_SL_OUT));
+    img_bldy = 16 * t / IMG_SL_OUT;
+    if (t == IMG_SL_OUT)
+      img_sph = 2;                      // (read on the next frame: this black one is shown first)
+  }
+  else if (img_sph == 2) {
+    img_next(img_sdir);                 // (slow: the screen stays black)
+    img_sph = 3;
+    img_st = 0;
+    img_bgx = -img_sdir * 240;
+    img_bldy = 16;
+  }
+  else if (img_sph == 3) {
+    const unsigned r = IMG_SL_IN - MIN(img_st, IMG_SL_IN);
+    img_bgx = -img_sdir * (int)(240 * r * r * r / (IMG_SL_IN * IMG_SL_IN * IMG_SL_IN));
+    img_bldy = 16 * r / IMG_SL_IN;
+    if (!r)
+      img_sph = 0;
+  }
+  else {
+    const unsigned t = MIN(img_st, IMG_BOUNCE);
+    img_bgx = img_sdir * (int)(16 * 4 * t * (IMG_BOUNCE - t) / (IMG_BOUNCE * IMG_BOUNCE));
+    if (t == IMG_BOUNCE)
+      img_sph = 0;
+  }
+}
+
+// Set at the flip (outside of the image guide: no shift, the menu blending). The screen side the
+// picture leaves is covered with black sprites (the backdrop is color 0 of the picture).
+static void img_regs(void) {
+  const bool on = submenu == MenuImage;
+  unsigned o = IMG_BLK_OAM;
+  if (on && img_bgx) {
+    const int x0 = img_bgx > 0 ? SCREEN_WIDTH - img_bgx : -img_bgx - 4 * 64;
+    for (int x = x0; x < x0 + 4 * 64 && o < IMG_BLK_OAM + 12; x += 64)
+      for (unsigned y = 0; y < SCREEN_HEIGHT; y += 64, o++) {
+        MEM_OAM[o * 4 + 0] = y | 0x2000;
+        MEM_OAM[o * 4 + 1] = (x & 0x1FF) | 0xC000;
+        MEM_OAM[o * 4 + 2] = IMG_BLK_TILE;
+      }
+  }
+  for (; o < IMG_BLK_OAM + 12; o++)
+    MEM_OAM[o * 4] = 0x0200;            // (hidden)
+  REG_BG2X = on ? (uint32_t)(img_bgx << 8) : 0;
+  REG_BLDCNT = on && img_bldy ? 0x00E4 : 0x1F40;  // (darkening BG2 and the backdrop)
+  REG_BLDY = on ? img_bldy : 0;
 }
 
 // A: original size / the whole picture
@@ -1691,6 +1897,7 @@ static bool action_image_zoom() {
 
 void draw_image_menu(uint8_t *fb, unsigned framen) {
   selbarpos = NOSELBAR;
+  img_slide_step();
   if (!img_ovl && !img_restore)
     return;
   // (both frame buffers get the picture back when the box goes)
@@ -2012,11 +2219,10 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
         memory_copy16((uint16_t*)fb, (const uint16_t*)&MEM_VRAM_U8[0xA000 * (framen ^ 1)], SCREEN_WIDTH * SCREEN_HEIGHT / 2);
         img_dup = false;
       }
-    } else {
+    } else if (submenu != MenuGuide) {  // (the guide keeps its frame buffers, it redraws what changes)
       fast_mem_clr_256((uint16_t*)fb, dup16(dup8(BG_COLOR)), SCREEN_WIDTH * SCREEN_HEIGHT);
       vtick();
-      if (submenu != MenuGuide)
-        render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
+      render_logo((uint16_t*)fb, SCREEN_WIDTH / 2, 20, 2);
     }
     vtick();
     selbarpos = NOSELBAR;
@@ -2145,6 +2351,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
 
     // Flip frame
     REG_DISPCNT = (REG_DISPCNT & ~0x10) | 0x1400 | (framen << 4);
+    img_regs();
 
     if (pt_pending) {
       pt_pending = false;
