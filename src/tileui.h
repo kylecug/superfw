@@ -75,6 +75,10 @@ void tl_commit(int list_sp, int list_y0, int list_y1);
 
 // Copies the strips rasterized since the last call to the VRAM (call it in the V-blank).
 void tl_flush(void);
+// Where they wait: TL_STAGE strips of TL_STAGE_BYTES (plain SDRAM, set before the first frame).
+#define TL_STAGE        24
+#define TL_STAGE_BYTES  (30 * 32)         // (TL_STRIP_TILES tiles)
+extern volatile void *tl_stage_mem;
 
 // Forgets what the VRAM holds (everything is rasterized again), and writes the maps.
 void tl_reset_vram(void);

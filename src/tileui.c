@@ -41,6 +41,7 @@ int tl_prof_lines(void) {
 // Maps:    screenblock 29 (list), 30 (page), 31 (overlay)
 #define TL_STRIP_TILES  30
 #define TL_STRIP_BYTES  (TL_STRIP_TILES * 32)
+_Static_assert(TL_STRIP_BYTES == TL_STAGE_BYTES, "staging strip size");
 #define TL_SLOTS        21
 
 #define PAGE_TILES      ((volatile uint8_t*)0x06000000)
@@ -107,11 +108,12 @@ static int prev_lo = 0, prev_hi = -1;   // List: strips shown by the previous co
 
 // The rasterized strips are kept aside and copied to the VRAM at the V-blank (tl_flush(), from the
 // flip): copying them as they were drawn showed half updated windows and texts whenever a frame
-// took longer than a frame to draw. They wait in the SDRAM (the EWRAM is full, the copy of a full
-// staging area takes about 20 scanlines of the V-blank). When more strips change than fit (a new
-// page: the old layers are hidden then) the rest go to the VRAM right away.
-#define TL_STAGE     24
-#define stage        ((volatile uint32_t (*)[STRIP_WORDS])(ROM_HISCRATCH_U8 + 0xB20000))
+// took longer than a frame to draw. They wait in the low SDRAM (tl_stage_mem, set by the menu: the
+// EWRAM is full, and the high SDRAM is the SD card interface while the menu runs; the copy of a
+// full staging area takes about 20 scanlines of the V-blank). When more strips change than fit (a
+// new page: the old layers are hidden then) the rest go to the VRAM right away.
+#define stage        ((volatile uint32_t (*)[STRIP_WORDS])tl_stage_mem)
+volatile void *tl_stage_mem;
 static volatile void *stage_dst[TL_STAGE] __attribute__((section(".ewram")));
 static unsigned nstaged;
 static uint16_t coltmp[SCREEN_W] __attribute__((section(".ewram")));

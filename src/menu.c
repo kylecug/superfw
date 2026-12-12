@@ -615,6 +615,7 @@ typedef struct {
   t_centry fentries[BROWSER_MAXFN_CNT];
   t_rentry rentries[RECENT_MAXFN_CNT];
   t_reg_entry_max nordata;
+  uint32_t tl_stage[TL_STAGE * TL_STAGE_BYTES / 4];    // Strips the tile renderer copies at the V-blank
 } t_sdram_state;
 
 _Static_assert (sizeof(t_sdram_state) <= 14.5*1024*1024, "scratch SDRAM doesn't exceed 14.5MB");
@@ -1484,7 +1485,6 @@ static int txt_nchap = -1;             // -1: not looked for yet
 // The page under the menu, kept in the scratch SDRAM while the menu is open: the menu is redrawn
 // on top of a copy of it (drawing a turned page takes a while).
 #define TXT_PAGE        (ROM_HISCRATCH_U8 + 0xB10000)
-// (ROM_HISCRATCH_U8 + 0xB20000: 24KB, the strips the tile renderer copies at the V-blank)
 static struct {
   bool ok;
   uint32_t top;
@@ -5220,6 +5220,7 @@ static const struct {
 // Tile mode: the menu. Bitmap mode: text reader, image viewer and the progress bars.
 static void video_tiles(void) {
   tilemode = true;
+  tl_stage_mem = sdr_state->tl_stage;
   REG_DISPCNT = 0x0040;            // Nothing but the (black) backdrop until the first frame is ready
   REG_BGxCNT(0) = TL_BG0CNT;
   REG_BGxCNT(1) = TL_BG1CNT;
