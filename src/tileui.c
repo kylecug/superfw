@@ -74,9 +74,9 @@ typedef struct {
   uint32_t hash;
 } t_tcmd;
 
-#define TL_NCMDS      256
-#define TL_STRBYTES   3072
-#define TL_COLWORDS   4096
+#define TL_NCMDS      160          // (the menu screens peak at about 60 commands and 1500 columns)
+#define TL_STRBYTES   2048
+#define TL_COLWORDS   3072
 
 static t_tcmd cmds[TL_NCMDS] __attribute__((section(".ewram")));
 static char strarena[TL_STRBYTES] __attribute__((section(".ewram")));
@@ -113,7 +113,15 @@ void tl_colormap(unsigned color8, unsigned nibble) {
   nibmap[color8 & 0xFF] = nibble;
 }
 
+#ifdef EMU_SD
+volatile unsigned tl_hw[3];   // High water marks (test builds)
+#endif
 void tl_begin(void) {
+  #ifdef EMU_SD
+  if (ncmds > tl_hw[0]) tl_hw[0] = ncmds;
+  if (colused > tl_hw[1]) tl_hw[1] = colused;
+  if (strused > tl_hw[2]) tl_hw[2] = strused;
+  #endif
   ncmds = strused = colused = 0;
 }
 
