@@ -23,6 +23,7 @@ firmware and the release packages, its license, and how far that was verified.
 |---|---|---|---|
 | SuperFW（David Guillen Fandos） | GPL-3.0-or-later | <https://github.com/davidgfnet/superfw> | 已核对：源码文件头写明 GPL v3 或更高版本。注意上游仓库自己没有放 LICENSE 文件，本分支补上了 |
 | FatFs R0.15（ChaN） | 类 BSD 的 1 条款许可 | `fatfs/` 目录 | 已核对：`fatfs/ff.c` 文件头 |
+| TJpgDec R0.03（ChaN），看图功能的 JPEG 解码 | ChaN 的自由许可：可自由使用、修改、再发布，须保留版权声明，无担保 | `src/tjpgd/` 目录 | 已核对：`src/tjpgd/tjpgd.c` 文件头 |
 | nanoprintf | 公共领域 | 上游 | 按上游标注 |
 | heapsort | 3 条款 BSD | 上游 | 按上游标注 |
 | apultra、upkr（只在编译时使用，上游用 C++ 重新实现） | zlib / 公共领域 | `tools/` | 按上游标注 |
