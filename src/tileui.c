@@ -1,0 +1,487 @@
+/*
+ * Copyright (C) 2026 SuperFW contributors
+ *
+ * This program is free software: you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.	 See the GNU
+ * General Public License for more details.
+ */
+
+// Tile mode renderer of the menu: records draw commands, rasterizes the 8 line strips that changed.
+// See tileui.h.
+
+#include <stdint.h>
+#include <string.h>
+#include <stdbool.h>
+
+#include "gbahw.h"
+#include "compiler.h"
+#include "tileui.h"
+#include "fonts/font_render.h"
+#include "common.h"
+
+#ifdef EMU_SD
+// Test builds: scanline clock (V-blank starts a frame) and counters read by the emulator.
+int tl_prof_lines(void) {
+  return (int)(frame_count * 228 + (REG_VCOUNT + 68) % 228);
+}
+#define PROF_DBG ((volatile uint32_t*)0x09F00040)
+#endif
+
+// ---- VRAM layout (BG VRAM is 64KB) -------------------------------------------------------------
+// Page:    charbase 0, tiles 0..599          0x0000..0x4AFF   (30x20 tiles, row major)
+// List:    charbase 1, tiles 88..717         0x4B00..0x99BF   (TL_SLOTS strips of 30 tiles)
+// Overlay: charbase 2, tiles 206..805        0x99C0..0xE4BF   (30x20 tiles, row major)
+// Blank:   charbase 2, tile 806              0xE4C0..0xE4DF   (transparent, around the overlay)
+// Maps:    screenblock 29 (list), 30 (page), 31 (overlay)
+#define TL_STRIP_TILES  30
+#define TL_STRIP_BYTES  (TL_STRIP_TILES * 32)
+#define TL_SLOTS        21
+
+#define PAGE_TILES      ((volatile uint8_t*)0x06000000)
+#define LIST_TILES      ((volatile uint8_t*)0x06004B00)
+#define LIST_TILE0      88
+#define OVL_TILES       ((volatile uint8_t*)0x060099C0)
+#define OVL_TILE0       206
+#define OVL_BLANK       806
+#define BLANK_TILE      ((volatile uint8_t*)0x0600E4C0)
+#define MAP_LIST        ((volatile uint16_t*)0x0600E800)
+#define MAP_PAGE        ((volatile uint16_t*)0x0600F000)
+#define MAP_OVL         ((volatile uint16_t*)0x0600F800)
+#define MAPE(t)         ((uint16_t)((t) | (TL_PALBANK << 12)))
+
+#define SCREEN_W        240
+#define SCREEN_STRIPS   20
+
+// ---- Commands ---------------------------------------------------------------------------------
+enum { TC_RECT = 0, TC_ROUND, TC_RBOX, TC_TEXT };
+
+typedef struct {
+  uint8_t type, layer;
+  uint8_t col, col2;        // Nibbles: color, RBOX fill (0xFF: none), ROUND: top_only
+  int16_t x0, x1;           // RECT: [x0, x1); ROUND/RBOX: left, right; TEXT: x, column count
+  int32_t y0, y1;           // Shape rows [y0, y1); TEXT: cell top, -
+  int32_t ry0, ry1;         // Rows actually touched (shape rows clipped)
+  uint16_t rowmask, skip;   // TEXT
+  uint16_t maxcols;
+  uint16_t stroff;          // TEXT: offset in the string arena
+  int16_t coloff;           // TEXT: offset in the column arena (-1: not decoded yet)
+  uint32_t hash;
+} t_tcmd;
+
+#define TL_NCMDS      256
+#define TL_STRBYTES   3072
+#define TL_COLWORDS   4096
+
+static t_tcmd cmds[TL_NCMDS] __attribute__((section(".ewram")));
+static char strarena[TL_STRBYTES] __attribute__((section(".ewram")));
+static uint16_t colarena[TL_COLWORDS] __attribute__((section(".ewram")));
+static unsigned ncmds, strused, colused;
+static unsigned curlayer = TL_PAGE;
+
+static uint8_t nibmap[256] __attribute__((section(".ewram")));          // Menu color (8 bit index) -> nibble
+
+// What the VRAM holds: hash of the commands each strip was rasterized from.
+static uint32_t page_hash[SCREEN_STRIPS], ovl_hash[SCREEN_STRIPS];
+static int32_t slot_vs[TL_SLOTS];    // List: virtual strip held by each slot (-1: none)
+static uint32_t slot_hash[TL_SLOTS];
+static int8_t maprow_slot[32];       // List: slot each map row points to
+static int prev_lo = 0, prev_hi = -1;   // List: strips shown by the previous commit
+
+// The strip being rasterized: 30 tiles of 8 rows of 8 nibbles (one word per tile row). It lives in
+// a corner of the sprite VRAM that the tile mode does not use (IWRAM is short, VRAM is fast enough
+// and has no problem with word accesses).
+#define strip   ((uint32_t*)0x06013000)
+#define STRIP_WORDS  (TL_STRIP_TILES * 8)
+static uint16_t coltmp[SCREEN_W] __attribute__((section(".ewram")));
+
+static const uint8_t round_inset[4] = { 3, 2, 1, 1 };
+
+#define FNV_INIT  0x811C9DC5U
+#define FNV_MUL   0x01000193U
+
+static inline uint32_t mix(uint32_t h, uint32_t v) {
+  return (h ^ v) * FNV_MUL;
+}
+
+void tl_colormap(unsigned color8, unsigned nibble) {
+  nibmap[color8 & 0xFF] = nibble;
+}
+
+void tl_begin(void) {
+  ncmds = strused = colused = 0;
+}
+
+void tl_layer(unsigned layer) {
+  curlayer = layer;
+}
+
+unsigned tl_cur_layer(void) {
+  return curlayer;
+}
+
+static t_tcmd *newcmd(unsigned type, int ry0, int ry1) {
+  if (ncmds >= TL_NCMDS || ry1 <= ry0)
+    return NULL;
+  t_tcmd *c = &cmds[ncmds++];
+  c->type = type;
+  c->layer = curlayer;
+  c->ry0 = ry0;
+  c->ry1 = ry1;
+  return c;
+}
+
+static uint32_t cmd_hash(const t_tcmd *c) {
+  uint32_t h = FNV_INIT;
+  h = mix(h, c->type | (c->col << 8) | (c->col2 << 16));
+  h = mix(h, (uint16_t)c->x0 | ((uint32_t)(uint16_t)c->x1 << 16));
+  h = mix(h, c->y0);
+  h = mix(h, c->y1);
+  h = mix(h, c->ry0);
+  h = mix(h, c->ry1);
+  return h;
+}
+
+void tl_rect(int x0, int x1, int y0, int y1, unsigned color8) {
+  if (x0 < 0) x0 = 0;
+  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x1 <= x0)
+    return;
+  t_tcmd *c = newcmd(TC_RECT, y0, y1);
+  if (!c)
+    return;
+  c->col = nibmap[color8 & 0xFF];
+  c->col2 = 0;
+  c->x0 = x0; c->x1 = x1;
+  c->y0 = y0; c->y1 = y1;
+  c->hash = cmd_hash(c);
+}
+
+void tl_round(int x, int y, int w, int h, unsigned color8, bool top_only, int cy0, int cy1) {
+  t_tcmd *c = newcmd(TC_ROUND, y > cy0 ? y : cy0, y + h < cy1 ? y + h : cy1);
+  if (!c)
+    return;
+  c->col = nibmap[color8 & 0xFF];
+  c->col2 = top_only;
+  c->x0 = x; c->x1 = x + w;
+  c->y0 = y; c->y1 = y + h;
+  c->hash = cmd_hash(c);
+}
+
+void tl_rbox(int l, int r, int t, int b, unsigned outline8, int fill8, int cy0, int cy1) {
+  t_tcmd *c = newcmd(TC_RBOX, t > cy0 ? t : cy0, b < cy1 ? b : cy1);
+  if (!c)
+    return;
+  c->col = nibmap[outline8 & 0xFF];
+  c->col2 = fill8 >= 0 ? nibmap[fill8 & 0xFF] : 0xFF;
+  c->x0 = l; c->x1 = r;
+  c->y0 = t; c->y1 = b;
+  c->hash = cmd_hash(c);
+}
+
+// Copies a string (terminator included) and hashes it, in one pass. Returns the bytes copied, 0
+// if it does not fit in max bytes.
+ARM_CODE IWRAM_CODE NOINLINE
+static unsigned copy_hash(char *dst, const char *src, unsigned max, uint32_t *hash) {
+  uint32_t h = FNV_INIT;
+  for (unsigned n = 0; n < max; n++) {
+    const uint8_t ch = (uint8_t)src[n];
+    dst[n] = ch;
+    if (!ch) {
+      *hash = h;
+      return n + 1;
+    }
+    h = (h ^ ch) * 16777619U;
+  }
+  return 0;
+}
+
+void tl_text(const char *s, int x, int y, unsigned skip, unsigned maxcols, unsigned rowmask, unsigned color8) {
+  rowmask &= 0xFFFF;
+  if (!rowmask || !*s || x >= SCREEN_W)
+    return;
+  if (x < 0) {
+    skip += -x;
+    if (maxcols <= (unsigned)-x)
+      return;
+    maxcols -= -x;
+    x = 0;
+  }
+  if (maxcols > (unsigned)(SCREEN_W - x))
+    maxcols = SCREEN_W - x;
+
+  int lo = 0, hi = 15;
+  while (!(rowmask & (1U << lo))) lo++;
+  while (!(rowmask & (1U << hi))) hi--;
+
+  if (strused >= TL_STRBYTES)
+    return;
+  uint32_t sh;
+  const unsigned len = copy_hash(&strarena[strused], s, TL_STRBYTES - strused, &sh);
+  if (!len)
+    return;
+  t_tcmd *c = newcmd(TC_TEXT, y + lo, y + hi + 1);
+  if (!c)
+    return;
+  c->stroff = strused;
+  strused += len;
+  c->col = nibmap[color8 & 0xFF];
+  c->col2 = 0;
+  c->x0 = x; c->x1 = 0;
+  c->y0 = y; c->y1 = y + 16;
+  c->rowmask = rowmask;
+  c->skip = skip > 0xFFFF ? 0xFFFF : skip;
+  c->maxcols = maxcols;
+  c->coloff = -1;
+  uint32_t h = cmd_hash(c);
+  h = mix(h, rowmask | ((uint32_t)c->skip << 16));
+  h = mix(h, maxcols);
+  c->hash = mix(h, sh);
+}
+
+// ---- Rasterization -------------------------------------------------------------------------------
+// Fills the pixels [x0, x1) of strip row r.
+ARM_CODE IWRAM_CODE NOINLINE
+static void sb_span(unsigned r, int x0, int x1, uint32_t cw) {
+  if (x0 < 0) x0 = 0;
+  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x1 <= x0)
+    return;
+  const int t0 = x0 >> 3, t1 = (x1 - 1) >> 3;
+  uint32_t *p = &strip[t0 * 8 + r];
+  const uint32_t m0 = 0xFFFFFFFFU << ((x0 & 7) * 4);
+  const uint32_t m1 = 0xFFFFFFFFU >> ((7 - ((x1 - 1) & 7)) * 4);
+  if (t0 == t1) {
+    const uint32_t m = m0 & m1;
+    *p = (*p & ~m) | (cw & m);
+    return;
+  }
+  *p = (*p & ~m0) | (cw & m0);
+  p += 8;
+  for (int t = t0 + 1; t < t1; t++, p += 8)
+    *p = cw;
+  *p = (*p & ~m1) | (cw & m1);
+}
+
+// Text: the glyph columns (bit j = cell row j) for the strip rows [sy, sy + 8).
+ARM_CODE IWRAM_CODE NOINLINE
+static void sb_text(const uint16_t *cols, unsigned n, int x, int celly, unsigned rowmask, int sy, unsigned nib) {
+  for (unsigned r = 0; r < 8; r++) {
+    const int j = sy + (int)r - celly;
+    if (j < 0 || j > 15 || !(rowmask & (1U << j)))
+      continue;
+    const unsigned bit = 1U << j;
+    uint32_t *row = &strip[r];
+    for (unsigned i = 0; i < n; i++) {
+      if (cols[i] & bit) {
+        const unsigned px = x + i;
+        uint32_t *w = &row[(px >> 3) * 8];
+        const unsigned sh = (px & 7) * 4;
+        *w = (*w & ~(0xFU << sh)) | (nib << sh);
+      }
+    }
+  }
+}
+
+static void raster_cmd(t_tcmd *c, int sy) {
+  const int ra = c->ry0 > sy ? c->ry0 : sy;
+  const int rb = c->ry1 < sy + 8 ? c->ry1 : sy + 8;
+  const uint32_t cw = c->col * 0x11111111U;
+
+  switch (c->type) {
+  case TC_RECT:
+    for (int y = ra; y < rb; y++)
+      sb_span(y - sy, c->x0, c->x1, cw);
+    break;
+  case TC_ROUND: {
+    const int h = c->y1 - c->y0;
+    for (int y = ra; y < rb; y++) {
+      const int i = y - c->y0;
+      const int d = c->col2 ? i : (i < h - 1 - i ? i : h - 1 - i);
+      const int ins = d < 4 ? round_inset[d] : 0;
+      sb_span(y - sy, c->x0 + ins, c->x1 - ins, cw);
+    }
+    break;
+  }
+  case TC_RBOX: {
+    const int h = c->y1 - c->y0;
+    const uint32_t fw = c->col2 * 0x11111111U;
+    for (int y = ra; y < rb; y++) {
+      const int i = y - c->y0;
+      const int d = i < h - 1 - i ? i : h - 1 - i;
+      const int ins = d < 4 ? round_inset[d] : 0;
+      const int xa = c->x0 + ins, xb = c->x1 - ins;
+      if (d < 2)
+        sb_span(y - sy, xa, xb, cw);
+      else {
+        sb_span(y - sy, xa, xa + 2, cw);
+        sb_span(y - sy, xb - 2, xb, cw);
+        if (c->col2 != 0xFF)
+          sb_span(y - sy, xa + 2, xb - 2, fw);
+      }
+    }
+    break;
+  }
+  case TC_TEXT: {
+    const uint16_t *cols;
+    unsigned n;
+    if (c->coloff >= 0) {
+      cols = &colarena[c->coloff];
+      n = c->x1;
+    } else if (colused + c->maxcols <= TL_COLWORDS) {
+      n = font_text_cols(&strarena[c->stroff], &colarena[colused], c->skip, c->maxcols);
+      c->coloff = colused;
+      c->x1 = n;
+      cols = &colarena[colused];
+      colused += n;
+    } else {
+      n = font_text_cols(&strarena[c->stroff], coltmp, c->skip, c->maxcols);
+      cols = coltmp;
+    }
+    sb_text(cols, n, c->x0, c->y0, c->rowmask, sy, c->col);
+    break;
+  }
+  }
+}
+
+// Rasterizes the rows [sy, sy + 8) of a layer and copies the strip to the VRAM.
+static void raster_strip(unsigned layer, int sy, volatile void *dst) {
+  #ifdef EMU_SD
+  PROF_DBG[4]++;
+  #endif
+  dma_memset16(strip, 0, STRIP_WORDS * 2);
+  for (unsigned i = 0; i < ncmds; i++) {
+    t_tcmd *c = &cmds[i];
+    if (c->layer == layer && c->ry0 < sy + 8 && c->ry1 > sy)
+      raster_cmd(c, sy);
+  }
+  dma_memcpy32(dst, strip, STRIP_WORDS);
+}
+
+// Hashes of the strips [s0, s0 + n) of a layer (by the commands that touch them).
+static void strip_hashes(unsigned layer, int s0, unsigned n, uint32_t *h) {
+  for (unsigned i = 0; i < n; i++)
+    h[i] = FNV_INIT;
+  for (unsigned i = 0; i < ncmds; i++) {
+    const t_tcmd *c = &cmds[i];
+    if (c->layer != layer)
+      continue;
+    int a = (c->ry0 >> 3) - s0, b = ((c->ry1 - 1) >> 3) - s0;
+    if (b < 0 || a >= (int)n)
+      continue;
+    if (a < 0) a = 0;
+    if (b >= (int)n) b = n - 1;
+    for (int s = a; s <= b; s++)
+      h[s] = mix(h[s], c->hash);
+  }
+}
+
+static void commit_screen(unsigned layer, uint32_t *stored, volatile uint8_t *tiles) {
+  uint32_t h[SCREEN_STRIPS];
+  strip_hashes(layer, 0, SCREEN_STRIPS, h);
+  for (unsigned s = 0; s < SCREEN_STRIPS; s++) {
+    if (h[s] != stored[s]) {
+      raster_strip(layer, s * 8, &tiles[s * TL_STRIP_BYTES]);
+      stored[s] = h[s];
+    }
+  }
+}
+
+static void map_list_row(unsigned m, unsigned slot) {
+  if (maprow_slot[m] == (int)slot)
+    return;
+  maprow_slot[m] = slot;
+  volatile uint16_t *row = &MAP_LIST[m * 32];
+  const unsigned t0 = LIST_TILE0 + slot * TL_STRIP_TILES;
+  for (unsigned c = 0; c < TL_STRIP_TILES; c++)
+    row[c] = MAPE(t0 + c);
+}
+
+static void commit_list(int list_sp, int list_y0, int list_y1) {
+  if (list_y1 <= list_y0)
+    return;
+  const int lo = (list_y0 + list_sp) >> 3;
+  const int hi = (list_y1 - 1 + list_sp) >> 3;
+  const unsigned n = hi - lo + 1;
+  uint32_t h[32];
+  if (n > TL_SLOTS)
+    return;      // (never: the viewport is shorter than the ring)
+  strip_hashes(TL_LIST, lo, n, h);
+
+  for (unsigned k = 0; k < n; k++) {
+    const int vs = lo + (int)k;
+    int slot = -1;
+    for (unsigned i = 0; i < TL_SLOTS; i++)
+      if (slot_vs[i] == vs) {
+        slot = i;
+        break;
+      }
+    if (slot < 0) {
+      // A free slot, or one that neither this frame nor the one on screen shows.
+      int fallback = -1;
+      for (unsigned i = 0; i < TL_SLOTS; i++) {
+        const int v = slot_vs[i];
+        if (v >= lo && v <= hi)
+          continue;
+        if (v < 0 || v < prev_lo || v > prev_hi) {
+          slot = i;
+          break;
+        }
+        if (fallback < 0)
+          fallback = i;
+      }
+      if (slot < 0)
+        slot = fallback;
+      slot_vs[slot] = vs;
+      slot_hash[slot] = ~h[k];        // (forces the rasterization)
+    }
+    map_list_row(vs & 31, slot);
+    if (slot_hash[slot] != h[k]) {
+      raster_strip(TL_LIST, vs * 8, &LIST_TILES[slot * TL_STRIP_BYTES]);
+      slot_hash[slot] = h[k];
+    }
+  }
+  prev_lo = lo;
+  prev_hi = hi;
+}
+
+
+void tl_commit(int list_sp, int list_y0, int list_y1) {
+  #ifdef EMU_SD
+  const int t0 = tl_prof_lines();
+  #endif
+  commit_screen(TL_PAGE, page_hash, PAGE_TILES);
+  commit_list(list_sp, list_y0, list_y1);
+  commit_screen(TL_OVL, ovl_hash, OVL_TILES);
+  #ifdef EMU_SD
+  PROF_DBG[3] += tl_prof_lines() - t0;
+  #endif
+}
+
+void tl_reset_vram(void) {
+  // Maps: page and overlay are a 30x20 row major tile sheet, the rest of the overlay is blank.
+  for (unsigned r = 0; r < 32; r++)
+    for (unsigned c = 0; c < 32; c++) {
+      const bool in = r < SCREEN_STRIPS && c < TL_STRIP_TILES;
+      MAP_PAGE[r * 32 + c] = MAPE(in ? r * TL_STRIP_TILES + c : 0);
+      MAP_OVL[r * 32 + c] = MAPE(in ? OVL_TILE0 + r * TL_STRIP_TILES + c : OVL_BLANK);
+      MAP_LIST[r * 32 + c] = MAPE(LIST_TILE0);
+    }
+  dma_memset16(BLANK_TILE, 0, 16);
+  for (unsigned i = 0; i < 32; i++)
+    maprow_slot[i] = -1;
+  for (unsigned i = 0; i < TL_SLOTS; i++) {
+    slot_vs[i] = -1;
+    slot_hash[i] = 0;
+  }
+  // (0 is never the hash of a strip: everything gets rasterized on the next commit)
+  memset(page_hash, 0, sizeof(page_hash));
+  memset(ovl_hash, 0, sizeof(ovl_hash));
+  prev_lo = 0;
+  prev_hi = -1;
+}

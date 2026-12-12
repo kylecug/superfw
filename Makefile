@@ -17,6 +17,10 @@ OBJCOPY		:= $(PREFIX)objcopy
 COMPRESSION_RATIO ?= 4
 
 GLOBAL_DEFINES = -D__GBA__
+# EMU_SD=1: test build for the patched mGBA in tools/emu (block device port instead of the SD bus)
+ifeq ($(EMU_SD),1)
+  GLOBAL_DEFINES += -DEMU_SD
+endif
 
 # BOARD can be "sd", "lite", "chis"
 BOARD ?= sd
@@ -156,6 +160,7 @@ INFILES=src/gba_ewram_crt0.S \
         src/patcher.c \
         src/patches.S \
         src/menu.c \
+        src/tileui.c \
         src/txtview.c \
         src/imgutil.c \
         src/txtchap.c \

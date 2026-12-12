@@ -48,5 +48,8 @@ void draw_text_idx8(const char *s, uint8_t *buffer, unsigned pitch, uint8_t colo
 void draw_text_idx8_bus16(const char *s, uint8_t *buffer, unsigned pitch, uint8_t color);
 void draw_text_idx8_bus16_range(const char *s, uint8_t *buffer, unsigned skip, unsigned maxcols, unsigned pitch, uint8_t color);
 
+// Glyph columns (bit n = row n) of a text, after dropping "skip" columns, at most maxcols.
+unsigned font_text_cols(const char *s, uint16_t *out, unsigned skip, unsigned maxcols);
+
 #endif
 

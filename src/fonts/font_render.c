@@ -71,10 +71,22 @@ typedef struct {
 
 static t_blkcache blkcache[2];
 
+#ifndef NO_SUPERCARD_INIT
+// Advance (glyph width plus spacing) of recently measured characters. Measuring text (to fit or
+// truncate it) is done for every row the menu draws, every frame, and decoding the advance reads
+// slow SDRAM. Direct mapped, an entry holds code + 1 (0 is empty).
+#define WCACHE_SIZE 256
+static uint32_t wcache_code[WCACHE_SIZE] __attribute__((section(".ewram")));
+static uint8_t wcache_adv[WCACHE_SIZE] __attribute__((section(".ewram")));
+#endif
+
 // Must be called whenever the font data in memory is replaced.
 void font_cache_flush(void) {
   blkcache[0].chptr = NULL;
   blkcache[1].chptr = NULL;
+  #ifndef NO_SUPERCARD_INIT
+  memset(wcache_code, 0, sizeof(wcache_code));
+  #endif
 }
 
 // Fills the render info for a character that belongs to the (cached) block.
@@ -158,6 +170,24 @@ static bool lookup_chptr(uint32_t code, t_char_render_info *chinfo) {
   return false;
 }
 
+// Width in pixels a character takes (spacing included).
+static unsigned char_advance(uint32_t code) {
+  #ifndef NO_SUPERCARD_INIT
+  const unsigned slot = code & (WCACHE_SIZE - 1);
+  if (wcache_code[slot] == code + 1)
+    return wcache_adv[slot];
+  #endif
+  t_char_render_info chinfo;
+  if (!lookup_chptr(code, &chinfo))
+    lookup_chptr(MISSING_CHAR, &chinfo);
+  const unsigned adv = chinfo.char_width + chinfo.spacing_cols;
+  #ifndef NO_SUPERCARD_INIT
+  wcache_code[slot] = code + 1;
+  wcache_adv[slot] = adv;
+  #endif
+  return adv;
+}
+
 unsigned font_block_size() {
   const t_charblock_header *chdat = (const t_charblock_header*)(font_base_addr);
   return chdat->data_size;
@@ -166,12 +196,7 @@ unsigned font_block_size() {
 unsigned font_width(const char *s) {
   unsigned pxcnt = 0;
   while (*s) {
-    t_char_render_info chinfo;
-    uint32_t code = utf8_decode(s);
-    if (!lookup_chptr(code, &chinfo))
-      lookup_chptr(MISSING_CHAR, &chinfo);
-
-    pxcnt += chinfo.char_width + chinfo.spacing_cols;
+    pxcnt += char_advance(utf8_decode(s));
 
     s += utf8_chlen(s);
   }
@@ -185,12 +210,7 @@ unsigned font_width_lcap(const char *s, unsigned max_width) {
     if (pxcnt <= (signed)max_width)
       break;
 
-    t_char_render_info chinfo;
-    uint32_t code = utf8_decode(&s[bcnt]);
-    if (!lookup_chptr(code, &chinfo))
-      lookup_chptr(MISSING_CHAR, &chinfo);
-
-    unsigned chwidth = chinfo.char_width + chinfo.spacing_cols;
+    unsigned chwidth = char_advance(utf8_decode(&s[bcnt]));
     pxcnt -= chwidth;
     bcnt += utf8_chlen(&s[bcnt]);
   }
@@ -200,12 +220,7 @@ unsigned font_width_lcap(const char *s, unsigned max_width) {
 unsigned font_width_cap(const char *s, unsigned max_width) {
   unsigned pxcnt = 0, bcnt = 0;
   while (s[bcnt]) {
-    t_char_render_info chinfo;
-    uint32_t code = utf8_decode(&s[bcnt]);
-    if (!lookup_chptr(code, &chinfo))
-      lookup_chptr(MISSING_CHAR, &chinfo);
-
-    unsigned chwidth = chinfo.char_width + chinfo.spacing_cols;
+    unsigned chwidth = char_advance(utf8_decode(&s[bcnt]));
     unsigned newwidth = pxcnt + chwidth;
     if (newwidth > max_width)
       break;
@@ -223,12 +238,7 @@ unsigned font_width_cap_space(const char *s, unsigned max_width, unsigned *outwi
       max_w = pxcnt;
     }
 
-    t_char_render_info chinfo;
-    uint32_t code = utf8_decode(&s[bcnt]);
-    if (!lookup_chptr(code, &chinfo))
-      lookup_chptr(MISSING_CHAR, &chinfo);
-
-    unsigned chwidth = chinfo.char_width + chinfo.spacing_cols;
+    unsigned chwidth = char_advance(utf8_decode(&s[bcnt]));
     unsigned newwidth = pxcnt + chwidth;
     if (newwidth > max_width) {
       *outwidth = max_w;
@@ -325,4 +335,42 @@ void draw_text_idx8_bus16_range(const char *s, uint8_t *buffer, unsigned skip, u
 
 void draw_text_idx8_bus16(const char *s, uint8_t *buffer, unsigned pitch, uint8_t color) {
   draw_text_core(s, buffer, 0, 0x7FFFFFFF, pitch, color);
+}
+
+// Glyph columns of a text (bit n of a column is row n of the 16 row cell), for renderers that
+// rasterize the text themselves. Drops the first "skip" columns and writes at most "maxcols".
+// Returns the number of columns written.
+ARM_CODE IWRAM_CODE NOINLINE
+unsigned font_text_cols(const char *s, uint16_t *out, unsigned skip, unsigned maxcols) {
+  unsigned n = 0;
+  while (*s && n < maxcols) {
+    t_char_render_info chinfo;
+    const uint32_t code = utf8_decode(s);
+    if (!lookup_chptr(code, &chinfo))
+      lookup_chptr(MISSING_CHAR, &chinfo);
+    s += utf8_chlen(s);
+
+    const unsigned ncols = chinfo.char_width;
+    const unsigned totalcols = ncols + chinfo.spacing_cols;
+    if (skip >= totalcols) {
+      skip -= totalcols;
+      continue;
+    }
+    for (unsigned i = 0; i < totalcols; i++) {
+      if (skip) {
+        skip--;
+        continue;
+      }
+      unsigned ch = 0;
+      if (i < ncols) {
+        ch = chinfo.data[0][i];
+        for (unsigned c = 1; c < chinfo.nchars; c++)
+          ch |= chinfo.data[c][i];
+      }
+      out[n++] = ch;
+      if (n >= maxcols)
+        return n;
+    }
+  }
+  return n;
 }

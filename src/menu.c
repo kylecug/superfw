@@ -27,6 +27,7 @@
 #include "util.h"
 #include "utf_util.h"
 #include "fonts/font_render.h"
+#include "tileui.h"
 #include "txtview.h"
 #include "imgutil.h"
 #include "txtchap.h"
@@ -124,6 +125,11 @@ static unsigned anim_frames = 1;                   // Frames since the last rend
 static bool render_busy = false;
 static int clip_y0 = 0, clip_y1 = SCREEN_HEIGHT;   // Vertical clip of fill_rect and the text helpers
 
+// The menu is drawn with tiles (mode 0, see tileui.h) except for the text reader and the image
+// viewer, that use the bitmap mode (mode 4) like the old menu did. In tile mode the drawing helpers
+// below record commands instead of writing pixels (their "frame" argument is not used).
+static bool tilemode = false;
+
 static void anim_snap(t_anim *a, int v) {
   a->cur = a->tgt = v;
 }
@@ -187,6 +193,10 @@ static const uint8_t round_inset[4] = { 3, 2, 1, 1 };
 static void span8(volatile uint8_t *frame, int y, int x0, int x1, uint8_t color) {
   if (y < clip_y0 || y >= clip_y1 || x1 <= x0)
     return;
+  if (tilemode) {
+    tl_rect(x0, x1, y, y + 1, color);
+    return;
+  }
   volatile uint16_t *row = (volatile uint16_t*)&frame[y * SCREEN_WIDTH];
   if (x0 & 1) {
     row[x0 >> 1] = (row[x0 >> 1] & 0x00FF) | ((unsigned)color << 8);
@@ -202,6 +212,10 @@ static void span8(volatile uint8_t *frame, int y, int x0, int x1, uint8_t color)
 
 // Solid rectangle with rounded corners (top: only the upper corners are rounded).
 static void round_fill(volatile uint8_t *frame, int x, int y, int w, int h, uint8_t color, bool top_only) {
+  if (tilemode) {
+    tl_round(x, y, w, h, color, top_only, clip_y0, clip_y1);
+    return;
+  }
   for (int i = 0; i < h; i++) {
     int d = top_only ? i : (i < h - 1 - i ? i : h - 1 - i);
     const int ins = d < 4 ? round_inset[d] : 0;
@@ -211,6 +225,10 @@ static void round_fill(volatile uint8_t *frame, int x, int y, int w, int h, uint
 
 // Rounded box: 2 pixel outline, optional filling (-1: transparent). Right/bottom are exclusive.
 static void round_box(volatile uint8_t *frame, int l, int r, int t, int b, uint8_t outline, int fill) {
+  if (tilemode) {
+    tl_rbox(l, r, t, b, outline, fill, clip_y0, clip_y1);
+    return;
+  }
   const int h = b - t;
   for (int i = 0; i < h; i++) {
     const int d = i < h - 1 - i ? i : h - 1 - i;
@@ -568,6 +586,32 @@ static unsigned framen = 0;
 static unsigned objnum = 0;
 static t_oamobj fobjs[64];
 
+// ---- Tile mode: state and the sprites the hardware moves (selection bar, scroll thumb, cover) ----
+typedef struct { uint16_t a0, a1, a2; } t_rawobj;
+static t_rawobj tobjs[48] __attribute__((section(".ewram")));
+static unsigned tobjnum;
+
+#define OBJ_LO_TILES   ((volatile uint8_t*)0x06010000)   // OBJ VRAM below the icons (tile mode only)
+#define SPR_BAR_L      0          // 32x16 8bpp pieces of the list selection bar (in 32 byte units)
+#define SPR_BAR_M      16
+#define SPR_BAR_R      32
+#define SPR_THUMB      48         // 8x8 piece of the scroll thumb
+#define SPR_ART        64         // 3x3 32x32 sprites of the cover picture
+#define OPAL_BAR       254        // OBJ palette entries: selection bar, scroll thumb
+#define OPAL_THUMB     253
+
+static int list_sp;               // List scroll (pixels): content line list_vy0 + list_sp is at the top
+static bool list_on;              // The list layer is shown in this frame
+static int list_vy0, list_vy1;    // List viewport (screen lines)
+static int ovl_dy;                // Overlay layer offset (the START window slides with the scroll register)
+static bool ovl_slide_ok;         // Nothing else is on the overlay: the START window can slide that way
+static unsigned art_spr_gen = ~0U;
+
+static void tobj_add(unsigned a0, unsigned a1, unsigned a2) {
+  if (tobjnum < sizeof(tobjs) / sizeof(tobjs[0]))
+    tobjs[tobjnum++] = (t_rawobj){ a0, a1, a2 };
+}
+
 unsigned lang_lookup(uint16_t code) {
   for (unsigned i = 0; i < LANG_COUNT; i++)
     if (lang_codes[i] == code)
@@ -625,8 +669,13 @@ NOINLINE int romsort(const void *a, const void *b) {
   return strcasecmp(&ca->game_name[ca->bnoffset], &cb->game_name[cb->bnoffset]);
 }
 
+static void video_bitmap(void);
+#define DISPCNT_BITMAP   0x7444    // Mode 4, BG2, sprites (1D), windows 0 and 1
+
 static void loadrom_progress(unsigned done, unsigned total) {
   // Draws and flips the buffer, do not care about vsync here
+  if (tilemode)
+    video_bitmap();
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
 
   // Render the full background to a solid color
@@ -639,7 +688,7 @@ static void loadrom_progress(unsigned done, unsigned total) {
 
   dma_memset16(MEM_OAM, 0, 256);  // Clear icons
 
-  REG_DISPCNT = (REG_DISPCNT & ~0x10) | (framen << 4);
+  REG_DISPCNT = DISPCNT_BITMAP | (framen << 4);
   framen ^= 1;
 }
 
@@ -1741,8 +1790,28 @@ static void flashbrowser_reload() {
   #endif
 }
 
+// Tile mode: icons of the list rows are given in list space, the hardware clips them to the list
+// viewport. The page icons go behind the overlay layer (priority 2), the overlay ones on top of it.
+static bool icon_pos(unsigned x, unsigned y, unsigned *oy, unsigned *prio) {
+  int yy = (int)y;
+  *prio = 0;
+  if (tilemode) {
+    const unsigned l = tl_cur_layer();
+    if (l == TL_LIST) {
+      yy -= list_sp;
+      if (yy + 16 <= list_vy0 || yy >= list_vy1)
+        return false;
+    }
+    *prio = l == TL_OVL ? 0 : 2;
+  }
+  *oy = (unsigned)yy & 0xFF;
+  return objnum < sizeof(fobjs) / sizeof(fobjs[0]);
+}
+
 static inline void render_icon(unsigned x, unsigned y, unsigned iconn) {
-  fobjs[objnum++] = (t_oamobj){x, y, 8*iconn };
+  unsigned oy, prio;
+  if (icon_pos(x, y, &oy, &prio))
+    fobjs[objnum++] = (t_oamobj){x, oy, 8*iconn | (prio << 10) };
 }
 
 // Game pop-ups (load a GBA ROM, write to / launch from NOR): a window on top of the page with
@@ -1767,7 +1836,9 @@ static void popup_selbar(volatile uint8_t *frame, unsigned selector) {
 }
 
 static inline void render_icon_trans(unsigned x, unsigned y, unsigned iconn) {
-  fobjs[objnum++] = (t_oamobj){x, y | 0x0400, 8*iconn };
+  unsigned oy, prio;
+  if (icon_pos(x, y, &oy, &prio))
+    fobjs[objnum++] = (t_oamobj){x, oy | 0x0400, 8*iconn | (prio << 10) };
 }
 
 #define OBJ_SHAPE_WIDE   0x4000       // Shape 1 (16x8 with size 0), kept in the Y word
@@ -1808,41 +1879,88 @@ static unsigned guessicon(const char *path) {
   return ICON_BINFILE;
 }
 
+// Draws a text with the top of its 16 line cell at (x, y). The first "skip" columns are dropped,
+// at most maxcols are drawn. Rows are clipped by font_row_mask (see clip_text).
+static void put_text(volatile uint8_t *frame, const char *t, int x, int y, unsigned skip, unsigned maxcols) {
+  if (tilemode)
+    tl_text(t, x, y, skip, maxcols, font_row_mask, FT_COLOR);
+  else
+    draw_text_idx8_bus16_range(t, (uint8_t*)&frame[y * SCREEN_WIDTH + x], skip, maxcols, SCREEN_WIDTH, FT_COLOR);
+}
+
+// Measuring text means decoding every character, and the lists measure all their rows every
+// frame. The results for the recent strings are kept (checked against the text itself, the
+// pointer alone could be reused for another string).
+typedef struct {
+  const char *str;
+  uint32_t hash;
+  uint16_t width;      // Width of the whole string
+  uint16_t capw;       // Room cap was measured for (0xFFFF: none)
+  uint16_t cap;        // Bytes that fit in capw pixels
+} t_measure_memo;
+
+static t_measure_memo measure_memo[64] __attribute__((section(".ewram")));
+
+ARM_CODE IWRAM_CODE NOINLINE
+static uint32_t text_hash(const char *t) {
+  uint32_t h = 2166136261U;
+  while (*t)
+    h = (h ^ (uint8_t)*t++) * 16777619U;
+  return h;
+}
+
+// Width of the string, and (when it is wider than fitw) how many bytes fit in capw pixels.
+static const t_measure_memo *measure_text(const char *t, unsigned fitw, unsigned capw) {
+  const uint32_t h = text_hash(t);
+  t_measure_memo *m = &measure_memo[(((uintptr_t)t >> 2) ^ h ^ (h >> 11)) & 63];
+  if (m->str != t || m->hash != h) {
+    m->str = t;
+    m->hash = h;
+    m->width = font_width(t);
+    m->capw = 0xFFFF;
+  }
+  if (m->width > fitw && m->capw != capw) {
+    m->cap = font_width_cap(t, capw);
+    m->capw = capw;
+  }
+  return m;
+}
+
 // Draws text adding some support for overflow.
 #define THREEDOTS_WIDTH  9
 static void draw_text_ovf(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw) {
   clip_text((int)y);
-  uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x];
-  unsigned twidth = font_width(t);
-  if (twidth <= maxw)
-    draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+  const int bx = x;
+  const t_measure_memo *m = measure_text(t, maxw, MIN(maxw - THREEDOTS_WIDTH, 0xFFFEU));
+  if (m->width <= maxw)
+    put_text(frame, t, bx, y, 0, ~0U);
   else {
     char tmpbuf[256];
-    unsigned numchars = font_width_cap(t, maxw - THREEDOTS_WIDTH);
+    unsigned numchars = m->cap;
     memcpy(tmpbuf, t, numchars);
     memcpy(&tmpbuf[numchars], "...", 4);
-    draw_text_idx8_bus16(tmpbuf, basept, SCREEN_WIDTH, FT_COLOR);
+    put_text(frame, tmpbuf, bx, y, 0, ~0U);
   }
 }
 
 static void draw_text_leftovf(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw) {
   clip_text((int)y);
-  uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x];
+  const int bx = x;
   unsigned numchars = font_width_lcap(t, maxw - THREEDOTS_WIDTH);
   if (numchars) {
-    draw_text_idx8_bus16("...", basept, SCREEN_WIDTH, FT_COLOR);
-    draw_text_idx8_bus16(&t[numchars], basept + THREEDOTS_WIDTH, SCREEN_WIDTH, FT_COLOR);
+    put_text(frame, "...", bx, y, 0, ~0U);
+    put_text(frame, &t[numchars], bx + THREEDOTS_WIDTH, y, 0, ~0U);
   } else {
-    draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+    put_text(frame, t, bx, y, 0, ~0U);
   }
 }
 
 static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw, unsigned *franim) {
   clip_text((int)y);
-  uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x];
-  unsigned twidth = font_width(t);
+  const int bx = x;
+  unsigned twidth = measure_text(t, ~0U, 0)->width;
   if (twidth <= maxw)
-    draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+    put_text(frame, t, bx, y, 0, ~0U);
   else {
     render_busy = true;      // The text keeps scrolling
     unsigned anim = *franim > ANIM_INITIAL_WAIT ? (*franim - ANIM_INITIAL_WAIT) >> 4 : 0;
@@ -1851,12 +1969,12 @@ static void draw_text_ovf_rotate(const char *t, volatile uint8_t *frame, unsigne
     char tmpbuf[540];
     strcpy(tmpbuf, t);
     strcat(tmpbuf, "      ");
-    unsigned pixw = font_width(tmpbuf);
+    unsigned pixw = twidth + font_width("      ");
     if (anim > pixw)
       *franim = ANIM_INITIAL_WAIT + ((anim - pixw) << 4);
     strcat(tmpbuf, t);
 
-    draw_text_idx8_bus16_range(tmpbuf, basept, anim, maxw, SCREEN_WIDTH, FT_COLOR);
+    put_text(frame, tmpbuf, bx, y, anim, maxw);
   }
 }
 
@@ -1884,30 +2002,30 @@ static void draw_button_box(
 static void draw_rightj_text(const char *t, volatile uint8_t *frame, unsigned x, unsigned y) {
   clip_text((int)y);
   unsigned twidth = font_width(t);
-  uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - twidth];
-  draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+  const int bx = x - twidth;
+  put_text(frame, t, bx, y, 0, ~0U);
 }
 
 static void draw_central_text(const char *t, volatile uint8_t *frame, unsigned x, unsigned y) {
   clip_text((int)y);
   unsigned twidth = font_width(t);
-  uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - twidth / 2];
-  draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+  const int bx = x - twidth / 2;
+  put_text(frame, t, bx, y, 0, ~0U);
 }
 
 static void draw_central_text_ovf(const char *t, volatile uint8_t *frame, unsigned x, unsigned y, unsigned maxw) {
   clip_text((int)y);
   unsigned twidth = font_width(t);
   if (twidth <= maxw) {
-    uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - twidth / 2];
-    draw_text_idx8_bus16(t, basept, SCREEN_WIDTH, FT_COLOR);
+    const int bx = x - twidth / 2;
+    put_text(frame, t, bx, y, 0, ~0U);
   } else {
     char tmpbuf[256];
     unsigned numchars = font_width_cap(t, maxw - THREEDOTS_WIDTH);
     memcpy(tmpbuf, t, numchars);
     memcpy(&tmpbuf[numchars], "...", 4);
-    uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - maxw / 2];
-    draw_text_idx8_bus16(tmpbuf, basept, SCREEN_WIDTH, FT_COLOR);
+    const int bx = x - maxw / 2;
+    put_text(frame, tmpbuf, bx, y, 0, ~0U);
   }
 }
 
@@ -1950,8 +2068,8 @@ static void draw_central_text_wrapped(const char *t, volatile uint8_t *frame, un
     tmp[charcnt] = 0;
     if (nobreak)
       outw = font_width(tmp);
-    uint8_t *basept = (uint8_t*)&frame[y * SCREEN_WIDTH + x - outw / 2];
-    draw_text_idx8_bus16(tmp, basept, SCREEN_WIDTH, FT_COLOR);
+    const int bx = x - outw / 2;
+    put_text(frame, tmp, bx, y, 0, ~0U);
 
     t += charcnt;      // Advance text
     while (*t == ' ')
@@ -1984,6 +2102,12 @@ static void draw_central_text_wrapped(const char *t, volatile uint8_t *frame, un
 #define CW_ROWW     (CW_RIGHT - SYS_LEFT - 8)   // Row width
 
 static void fill_rect(volatile uint8_t *frame, unsigned x, unsigned y, unsigned w, unsigned h, uint8_t color) {
+  if (tilemode) {
+    const int y0 = MAX((int)y, clip_y0), y1 = MIN((int)(y + h), clip_y1);
+    if (y1 > y0)
+      tl_rect(x, x + w, y0, y1, color);
+    return;
+  }
   for (unsigned r = 0; r < h; r++) {
     const int yy = (int)(y + r);
     if (yy >= clip_y0 && yy < clip_y1)
@@ -2042,6 +2166,8 @@ static struct {
   unsigned since;    // frame_count when the selection changed
 } art;
 
+static unsigned art_pixgen;     // Bumped when art_pix gets a new picture
+
 // Frames the cursor has to rest on an entry before its cover is looked up (reading the card
 // blocks the menu for a moment, doing it while scrolling would make the scrolling stutter).
 #define ART_DELAY_FRAMES    6
@@ -2081,13 +2207,89 @@ static const char *art_region(char c) {
   return "";
 }
 
+// ---- Tile mode sprites ---------------------------------------------------------------------------
+// Pixel of an 8bpp sprite that is wt tiles wide (1D mapping).
+#define SPR8_PIX(wt, x, y)   (((((y) >> 3) * (wt) + ((x) >> 3)) * 64) + ((y) & 7) * 8 + ((x) & 7))
+
+// Draws the graphics of the bar and thumb sprites (OBJ VRAM below the icons, the bitmap mode uses
+// that memory for its second frame) and reloads the icons.
+static void tile_gfx_init(void) {
+  uint8_t buf[512];
+  const int h = LIST_ROWH;
+  for (unsigned part = 0; part < 3; part++) {
+    memset(buf, 0, sizeof(buf));
+    for (int y = 0; y < h; y++) {
+      const int d = MIN(y, h - 1 - y);
+      const int ins = d < 4 ? round_inset[d] : 0;
+      for (int x = 0; x < 32; x++)
+        if (part == 1 || (part == 0 && x >= ins) || (part == 2 && x < 32 - ins))
+          buf[SPR8_PIX(4, x, y)] = OPAL_BAR;
+    }
+    dma_memcpy16(&OBJ_LO_TILES[(SPR_BAR_L + part * 16) * 32], buf, 512 / 2);
+  }
+  memset(buf, 0, 64);
+  for (unsigned y = 0; y < 8; y++)
+    for (unsigned x = 0; x < 4; x++)
+      buf[SPR8_PIX(1, x, y)] = OPAL_THUMB;
+  dma_memcpy16(&OBJ_LO_TILES[SPR_THUMB * 32], buf, 64 / 2);
+  art_spr_gen = ~0U;
+
+  dma_memcpy16(MEM_VRAM_OBJS, icons_img, sizeof(icons_img) / 2);
+  dma_memset16(&MEM_VRAM_OBJS[63 * 256], dup8(SEL_COLOR), 256 / 2);
+}
+
+// The list selection bar: 32x16 pieces (left end, middle ones, right end), behind the list texts.
+static void spr_bar(int x, int y, int w) {
+  const unsigned a0 = ((unsigned)y & 0xFF) | 0x2000 | 0x4000;   // 8bpp, wide shape
+  const unsigned pr = 3 << 10;                                    // Behind the list layer
+  tobj_add(a0, ((unsigned)(x + w - 32) & 0x1FF) | 0x8000, SPR_BAR_R | pr);
+  tobj_add(a0, ((unsigned)x & 0x1FF) | 0x8000, SPR_BAR_L | pr);
+  for (int bx = x + 32; bx < x + w - 32; bx += 32)
+    tobj_add(a0, ((unsigned)MIN(bx, x + w - 64) & 0x1FF) | 0x8000, SPR_BAR_M | pr);
+}
+
+// A thumb of a scroll bar (4 pixels wide), made of 8x8 pieces.
+static void spr_thumb(int x, int y, int h) {
+  for (int k = 0; k < h; k += 8) {
+    const int yy = MIN(y + k, y + h - 8);
+    tobj_add(((unsigned)yy & 0xFF) | 0x2000, (unsigned)x & 0x1FF, SPR_THUMB | (2 << 10));
+  }
+}
+
+// The cover picture as 32x32 sprites (the tiles only have 16 colors).
+static void art_sprites(int ox, int oy) {
+  const unsigned nx = (art.w + 31) / 32, ny = (art.h + 31) / 32;
+  if (art_spr_gen != art_pixgen) {
+    art_spr_gen = art_pixgen;
+    uint8_t buf[1024];
+    for (unsigned sy = 0; sy < ny; sy++)
+      for (unsigned sx = 0; sx < nx; sx++) {
+        memset(buf, 0, sizeof(buf));
+        for (unsigned y = 0; y < 32 && sy * 32 + y < art.h; y++)
+          for (unsigned x = 0; x < 32 && sx * 32 + x < art.w; x++) {
+            const uint8_t v = art_pix[(sy * 32 + y) * art.w + sx * 32 + x];
+            buf[SPR8_PIX(4, x, y)] = v == BG_COLOR ? 0 : v;
+          }
+        dma_memcpy16(&OBJ_LO_TILES[(SPR_ART + (sy * 3 + sx) * 32) * 32], buf, sizeof(buf) / 2);
+      }
+    for (unsigned i = 0; i < ART_MAX_COLORS; i++)
+      MEM_PALETTE[256 + ART_PAL_BASE + i] = MEM_PALETTE[ART_PAL_BASE + i];
+  }
+  for (unsigned sy = 0; sy < ny; sy++)
+    for (unsigned sx = 0; sx < nx; sx++)
+      tobj_add(((unsigned)(oy + sy * 32) & 0xFF) | 0x2000, ((unsigned)(ox + sx * 32) & 0x1FF) | 0x8000,
+               (SPR_ART + (sy * 3 + sx) * 32) | (2 << 10));
+}
+
 static void art_draw(volatile uint8_t *frame, unsigned key) {
   const int bx = SCREEN_WIDTH - ART_BOX - 2;
   const int by = LIST_Y0 + 2;
   round_box(frame, bx, bx + ART_BOX, by, by + ART_BOX, FG_COLOR, BG_COLOR);
 
   // The picture of the previous selection stays until the new one is found (never an empty panel)
-  if (art.loaded) {
+  if (art.loaded && tilemode)
+    art_sprites(bx + ART_PAD + (((ART_MAX_W - art.w) / 2) & ~1), by + ART_PAD + (ART_MAX_H - art.h) / 2);
+  else if (art.loaded) {
     const int ox = bx + ART_PAD + (((ART_MAX_W - art.w) / 2) & ~1);
     const int oy = by + ART_PAD + (ART_MAX_H - art.h) / 2;
     for (unsigned r = 0; r < art.h; r++)
@@ -2156,6 +2358,57 @@ static void render_list(volatile uint8_t *frame, unsigned tab, int selector, int
   const int scr16 = listanim[tab].scr.cur;
   const int base = scr16 / rh16;                 // First (maybe partially) visible entry
   const int frac = (scr16 % rh16) / 16;          // Pixels the list is scrolled up by
+
+  if (tilemode) {
+    // The rows are drawn where they are in the list (they never move there), the list layer scrolls.
+    // The selection bar and the scroll thumb are sprites: animating them draws nothing.
+    list_on = true;
+    list_sp = scr16 / 16;
+    list_vy0 = LIST_Y0;
+    list_vy1 = list_bot;
+
+    int sy = LIST_Y0 + (listanim[tab].sel.cur - scr16) / 16;
+    sy = MAX(sy, LIST_Y0);
+    sy = MIN(sy, list_bot - LIST_ROWH);
+    spr_bar(2, sy, SCREEN_WIDTH - 2 - sbw - pw);
+
+    const int c0 = clip_y0, c1 = clip_y1;
+    clip_y0 = -0x40000000;
+    clip_y1 = 0x40000000;
+    tl_layer(TL_LIST);
+    #ifdef EMU_SD
+    int pt0 = tl_prof_lines();
+    #endif
+    for (int k = 0; k <= rows; k++) {
+      const int idx = list_sp / LIST_ROWH + k;
+      if (idx >= total)
+        break;
+      rowfn(frame, idx, LIST_Y0 + idx * LIST_ROWH, idx == selector, true, sbw + pw);
+    }
+    #ifdef EMU_SD
+    TL_PROF(6, pt0);
+    pt0 = tl_prof_lines();
+    #endif
+    tl_layer(TL_PAGE);
+    clip_y0 = c0;
+    clip_y1 = c1;
+
+    if (pw)
+      art_draw(frame, art_make_key(tab, selector));
+    #ifdef EMU_SD
+    #endif
+
+    if (sbw) {
+      const int track = rows * LIST_ROWH;
+      const int th = MAX(8, track * rows / total);
+      const int maxscr16 = (total - rows) * rh16;
+      int pos = maxscr16 > 0 ? (track - th) * scr16 / maxscr16 : 0;
+      pos = MIN(MAX(pos, 0), track - th);
+      fill_rect(frame, SCREEN_WIDTH - 6 - pw, LIST_Y0, 4, track, FG_COLOR);
+      spr_thumb(SCREEN_WIDTH - 6 - pw, LIST_Y0 + pos, th);
+    }
+    return;
+  }
 
   // Selection bar (behind the texts)
   int sy = LIST_Y0 + (listanim[tab].sel.cur - scr16) / 16;
@@ -2265,7 +2518,7 @@ static void draw_empty_state(volatile uint8_t *frame, const char *line1, const c
 
 // Bottom bar: the key hints, starting at the left.
 static void render_list_footer(volatile uint8_t *frame, unsigned hint_msg) {
-  dma_memset16(&frame[240*LIST_FOOTER_Y], dup8(FG_COLOR), 240*LIST_FOOTER_H/2);
+  fill_rect(frame, 0, LIST_FOOTER_Y, SCREEN_WIDTH, LIST_FOOTER_H, FG_COLOR);
   draw_text_ovf(msgs[lang_id][hint_msg], frame, 4, LIST_FOOTER_TXT_Y, SCREEN_WIDTH - 8);
 }
 
@@ -3194,6 +3447,10 @@ void render_system(volatile uint8_t *frame) {
     sys_last_tab = 0xFF;
     return;
   }
+  if (tilemode && ovl_slide_ok) {
+    ovl_dy = sys_dy;         // The overlay layer scrolls, the window is drawn where it ends
+    sys_dy = 0;
+  }
 
   box_clipped(frame, SYS_LEFT, CW_RIGHT, SW_TOP + sys_dy, CW_BOTTOM + sys_dy, FG_COLOR, BG_COLOR);
 
@@ -3276,7 +3533,7 @@ static void render_tabbar(volatile uint8_t *frame) {
 static bool menu_ready = false;         // The video is set up, the menu can be drawn at any time
 static uint8_t dim_level;               // 0..3: how much the page behind the windows is darkened
 static uint8_t press_flash;             // Frames left of the selection bar flash after pressing A
-static uint16_t fade_buf[512];          // Palette copy used by the fades
+static uint16_t fade_buf[512] __attribute__((section(".ewram")));        // Palette copy used by the fades
 static uint8_t fade_level;              // 16: black ... 0: normal (fade in when the menu starts)
 static const char *toast_msg;           // Message shown at the bottom, without blocking
 static int toast_timer;                 // Frames left
@@ -3302,6 +3559,18 @@ static void fade_apply(unsigned level) {
     const unsigned b = (((c >> 10) & 31) * k) >> 4;
     MEM_PALETTE[i] = r | (g << 5) | (b << 10);
   }
+}
+
+// Copies the menu colors to the palette bank of the tiles and to the sprite palette entries.
+static void tl_pal_sync(void) {
+  volatile uint16_t *b = &MEM_PALETTE[TL_PALBANK * 16];
+  b[1] = MEM_PALETTE[FG_COLOR];
+  b[2] = MEM_PALETTE[BG_COLOR];
+  b[3] = MEM_PALETTE[FT_COLOR];
+  b[4] = MEM_PALETTE[HI_COLOR];
+  b[5] = MEM_PALETTE[SEL_COLOR];
+  MEM_PALETTE[256 + OPAL_BAR] = MEM_PALETTE[SEL_COLOR];
+  MEM_PALETTE[256 + OPAL_THUMB] = MEM_PALETTE[HI_COLOR];
 }
 
 static void render_toast(volatile uint8_t *frame) {
@@ -3343,6 +3612,34 @@ static void update_effects(void) {
   }
   if (dim_level != target)
     render_busy = true;
+
+  if (tilemode) {
+    // Fade in: everything darkened by the brightness effect. Dim: everything but the window (it is
+    // in window 0, where the effects are off). Otherwise the alpha mode for the see-through sprites.
+    static const uint8_t dim_bldy[4] = { 0, 3, 5, 7 };
+    if (fade_level) {
+      render_busy = true;
+      fade_level = fade_level > anim_frames ? fade_level - anim_frames : 0;
+      REG_BLDCNT = 0x00FF;
+      REG_BLDY = fade_level;
+    } else if (dim_level) {
+      REG_BLDCNT = 0x00FF;
+      REG_BLDY = dim_bldy[dim_level];
+    } else {
+      REG_BLDCNT = 0x1F40;
+      REG_BLDY = 0;
+    }
+    REG_BLDALPHA = 0x0808;
+    MEM_PALETTE[256 + SEL_COLOR] = press_flash ? themes[menu_theme].hi_color : themes[menu_theme].hi_blend;
+    MEM_PALETTE[SEL_COLOR] = press_flash ? themes[menu_theme].fg_color : themes[menu_theme].hi_color;
+    tl_pal_sync();
+    if (press_flash)
+      press_flash = press_flash > anim_frames ? press_flash - anim_frames : 0;
+    if (press_flash)
+      render_busy = true;
+    return;
+  }
+
   if (dim_level) {
     // BG2 (first target) blended with the black backdrop (second target) at EVA/16, only where the
     // window effects are enabled (outside of the windows). The semi-transparent selection bar
@@ -3435,10 +3732,11 @@ static bool art_load_path(const char *path) {
   // every frame (the first cover is usually looked up while it still runs).
   for (unsigned i = 0; i < n; i++)
     MEM_PALETTE[ART_PAL_BASE + i] = fade_buf[ART_PAL_BASE + i] = ((const uint16_t*)palbuf)[i];
-  if (fade_level)
+  if (fade_level && !tilemode)
     fade_apply(fade_level);
   art.w = w;
   art.h = h;
+  art_pixgen++;
   return true;
 }
 
@@ -3635,6 +3933,7 @@ bool menu_background(void) {
 }
 
 // Shows a "loading" message right away (for operations that block for a while).
+static void tile_commit(void);
 void menu_render(unsigned fcnt);
 void menu_flip();
 static void show_loading(void) {
@@ -3642,8 +3941,14 @@ static void show_loading(void) {
     return;
   menu_render(0);
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
+  if (tilemode)
+    tl_layer(TL_OVL);
   box_clipped(frame, 60, 180, 66, 94, FG_COLOR, HI_COLOR);
   draw_central_text(msgs[lang_id][MSG_LOADING], frame, SCREEN_WIDTH / 2, 72);
+  if (tilemode) {
+    tl_layer(TL_PAGE);
+    tile_commit();
+  }
   menu_flip();
 }
 
@@ -3727,6 +4032,7 @@ void reload_theme(unsigned thnum) {
   // Palette entries for icons and other objects
   MEM_PALETTE[256 + SEL_COLOR] = themes[thnum].hi_blend;
   MEM_PALETTE[SEL_COLOR] = themes[thnum].hi_color;     // List selection bar
+  tl_pal_sync();
 }
 
 // Text reader: file name, encoding and position on top, the text, key hints at the bottom.
@@ -4760,6 +5066,135 @@ static const struct {
   { render_system,         1, SYS_LEFT, SW_TOP },
 };
 
+// ---- Video modes -----------------------------------------------------------------------------
+// Tile mode: the menu. Bitmap mode: text reader, image viewer and the progress bars.
+static void video_tiles(void) {
+  tilemode = true;
+  REG_DISPCNT = 0x0040;            // Nothing but the (black) backdrop until the first frame is ready
+  REG_BGxCNT(0) = TL_BG0CNT;
+  REG_BGxCNT(1) = TL_BG1CNT;
+  REG_BGxCNT(2) = TL_BG2CNT;
+  for (unsigned i = 0; i < 4; i++) {
+    REG_BGxHOFS(i) = 0;
+    REG_BGxVOFS(i) = 0;
+  }
+  tl_reset_vram();
+  tile_gfx_init();
+  tl_pal_sync();
+}
+
+static void video_bitmap(void) {
+  tilemode = false;
+  REG_DISPCNT = 0x0044;            // Mode 4, nothing shown until the first frame is ready
+  REG_BGxCNT(2) = 0;
+  REG_BG2PA = 0x100;
+  REG_BG2PB = 0;
+  REG_BG2PC = 0;
+  REG_BG2PD = 0x100;
+  REG_BG2X = 0;
+  REG_BG2Y = 0;
+  REG_WIN0H = REG_WIN0V = REG_WIN1H = REG_WIN1V = 0;
+  REG_WININ = 0x0404;
+  REG_WINOUT = 0x0014;
+  REG_BLDCNT = 0x1F40;
+  REG_BLDALPHA = 0x0808;
+  REG_BLDY = 0;
+  dma_memset16(MEM_OAM, 0, 256);
+}
+
+static void tile_commit(void) {
+  tl_commit(list_sp, list_vy0, list_on ? list_vy1 : -1);
+}
+
+static void menu_render_tiles(unsigned fcnt) {
+  volatile uint8_t *frame = MEM_VRAM_U8;      // (not used by the helpers in tile mode)
+  tl_begin();
+  tobjnum = 0;
+  list_on = false;
+  ovl_dy = 0;
+  clip_y0 = 0;
+  clip_y1 = SCREEN_HEIGHT;
+
+  // The page: tab bar, the current list (or its empty state), the footer
+  tl_layer(TL_PAGE);
+  fill_rect(frame, 0, 0, SCREEN_WIDTH, 16, FG_COLOR);
+  render_tabbar(frame);
+  fill_rect(frame, 0, 16, SCREEN_WIDTH, SCREEN_HEIGHT - 16, BG_COLOR);
+  static const t_mrender_fn renderfns[] = {
+    render_recent,
+    render_browser,
+    #ifdef SUPPORT_NORGAMES
+    render_flashbrowser,
+    #endif
+  };
+  #ifdef EMU_SD
+  const int pt0 = tl_prof_lines();
+  #endif
+  renderfns[smenu.menu_tab](frame);
+  #ifdef EMU_SD
+  TL_PROF(5, pt0);
+  #endif
+  smenu.anim_state += fcnt * animspd_lut[anim_speed];
+
+  // The overlay: START window, pop-up windows, questions, alerts, toast
+  tl_layer(TL_OVL);
+  const bool small_win = popup_is_window();
+  ovl_slide_ok = !small_win && !spop.qpop.message && !spop.rtcpop.callback && !spop.alert_msg && !toast_msg;
+  render_system(frame);
+  int wl = 0, wt = 0, wr = 0, wb = 0;       // Window 0: the window on top (no dim in it)
+  const int wtop = SW_TOP + win_slide.cur / 16;
+  if (wtop < SCREEN_HEIGHT - 2) {
+    wl = SYS_LEFT; wt = wtop; wr = CW_RIGHT; wb = MIN(CW_BOTTOM, SCREEN_HEIGHT);
+  }
+  if (small_win) {
+    popup_window_rect(&wl, &wt, &wr, &wb);
+    drop_objs_in(wl, wt, wr, wb);
+    popup_windows[spop.pop_num - 1].render(frame);
+    spop.anim += fcnt * animspd_lut[anim_speed];
+  }
+  if (spop.qpop.message && !spop.rtcpop.callback) {
+    render_popupq(frame, fcnt);
+    wl = QP_L; wt = qp_top; wr = QP_L + QP_W; wb = qp_bot;
+  }
+  if (spop.rtcpop.callback) {
+    render_rtcpop(frame);
+    wl = RT_L; wt = RT_T; wr = RT_R; wb = RT_B;
+  }
+  if (spop.alert_msg) {
+    const unsigned lines = MIN(6U, wrapped_lines(spop.alert_msg, 196));
+    const int h = lines * 16 + 16, top = SCREEN_HEIGHT / 2 - h / 2;
+    draw_box_full(frame, 15, 227, top, top + h, FG_COLOR, HI_COLOR);
+    draw_central_text_wrapped(spop.alert_msg, frame, SCREEN_WIDTH / 2, top + 8, 196);
+    wl = 15; wt = top; wr = 227; wb = top + h;
+  }
+  render_toast(frame);
+  update_effects();
+  font_row_mask = 0xFFFF;
+  tl_layer(TL_PAGE);
+
+  // Windows: 0 is the window on top (effects off), 1 the list viewport (the list layer only shows
+  // there).
+  wl = MAX(wl, 0); wt = MAX(wt, 0); wr = MIN(wr, SCREEN_WIDTH); wb = MIN(wb, SCREEN_HEIGHT);
+  if (wr > wl && wb > wt) {
+    REG_WIN0H = (wl << 8) | wr;
+    REG_WIN0V = (wt << 8) | wb;
+  } else {
+    REG_WIN0H = 0;
+    REG_WIN0V = 0;
+  }
+  if (list_on) {
+    REG_WIN1H = (0 << 8) | SCREEN_WIDTH;
+    REG_WIN1V = (list_vy0 << 8) | list_vy1;
+  } else {
+    REG_WIN1H = 0;
+    REG_WIN1V = 0;
+  }
+  REG_WININ = (fade_level ? 0x3B : 0x1B) | (0x3F << 8);
+  REG_WINOUT = list_on ? 0x2B : 0x3F;      // Outside of the viewport: no list, no sprites
+
+  tile_commit();
+}
+
 // Renders the menu. Arg0 represents the frame count difference with the
 // previous rendered frame (for animations and similar stuff).
 void menu_render(unsigned fcnt) {
@@ -4767,11 +5202,21 @@ void menu_render(unsigned fcnt) {
   render_busy = false;
   render_serial++;
   objnum = 0;
-  volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
   if (snd_cool) {
     snd_cool = snd_cool > anim_frames ? snd_cool - anim_frames : 0;
     render_busy = true;     // The cooldown counts rendered frames
   }
+
+  const bool bitmap = spop.pop_num == POPUP_TEXT || spop.pop_num == POPUP_IMAGE;
+  if (bitmap && tilemode)
+    video_bitmap();
+  else if (!bitmap && !tilemode)
+    video_tiles();
+  if (tilemode) {
+    menu_render_tiles(fcnt);
+    return;
+  }
+  volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
 
   // Render the tab menu on top (rows 0..15), highlighting the selected option
   dma_memset16(&frame[0], dup8(FG_COLOR), SCREEN_WIDTH*16/2);
@@ -4859,6 +5304,28 @@ void menu_render(unsigned fcnt) {
 }
 
 void menu_flip() {
+  if (tilemode) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < objnum && n < 128; i++, n++) {
+      MEM_OAM[n*4+0] = fobjs[i].y | 0x2000;
+      MEM_OAM[n*4+1] = fobjs[i].x | ((fobjs[i].y & OBJ_SHAPE_WIDE) ? 0 : 0x4000);
+      MEM_OAM[n*4+2] = fobjs[i].tn + 512;   // (the icons live at the same address as in mode 4)
+    }
+    for (unsigned i = 0; i < tobjnum && n < 128; i++, n++) {
+      MEM_OAM[n*4+0] = tobjs[i].a0;
+      MEM_OAM[n*4+1] = tobjs[i].a1;
+      MEM_OAM[n*4+2] = tobjs[i].a2;
+    }
+    for (; n < 128; n++) {
+      MEM_OAM[n*4+0] = 0x0200;       // Hidden
+      MEM_OAM[n*4+1] = 0;
+      MEM_OAM[n*4+2] = 0;
+    }
+    REG_BGxVOFS(2) = list_sp & 0x1FF;
+    REG_BGxVOFS(0) = (unsigned)(-ovl_dy) & 0x1FF;
+    REG_DISPCNT = 0x0040 | 0x0100 | 0x0200 | (list_on ? 0x0400 : 0) | 0x1000 | 0x6000;
+    return;
+  }
   for (unsigned i = 0; i < objnum; i++) {
     MEM_OAM[i*4+0] = fobjs[i].y | 0x2000;  // Use 256 entries palette
     // Size 16x16 (square) or 16x8 (wide shape, size bits stay 0)
@@ -4866,7 +5333,7 @@ void menu_flip() {
     MEM_OAM[i*4+2] = fobjs[i].tn + 512;    // OBJ numbers start at 512 for Mode 4
   }
   dma_memset16(&MEM_OAM[objnum*4], 0, 256 - objnum*2);  // Clear unused objects
-  REG_DISPCNT = (REG_DISPCNT & ~0x10) | (framen << 4);
+  REG_DISPCNT = DISPCNT_BITMAP | (framen << 4);
   framen ^= 1;
 }
 
@@ -4941,12 +5408,20 @@ void menu_init(int sram_testres) {
   prev_keys = curr_pressed_keys();
   take_key_edges();
 
-  // Fade in from black
+  // Colors of the tiles (palette bank TL_PALBANK): anything else draws like the text
+  for (unsigned i = 0; i < 256; i++)
+    tl_colormap(i, 3);
+  tl_colormap(FG_COLOR, 1);
+  tl_colormap(BG_COLOR, 2);
+  tl_colormap(FT_COLOR, 3);
+  tl_colormap(HI_COLOR, 4);
+  tl_colormap(SEL_COLOR, 5);
+
+  // Fade in from black (the brightness effect, see update_effects)
   menu_ready = true;
   if (ui_fx) {
     fade_capture();
     fade_level = 16;
-    fade_apply(16);
   }
 }
 

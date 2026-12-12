@@ -21,6 +21,7 @@
 // https://www.davidgf.net/2011/07/05/usb_sd_reader/index.html
 
 #include <stdio.h>
+#include <string.h>
 
 #include "gbahw.h"
 #include "supercard_driver.h"
@@ -185,6 +186,42 @@ void set_supercard_mode(unsigned mapped_area, bool write_access, bool sdcard_int
 
   write_supercard_mode(value);
 }
+
+#ifdef EMU_SD
+// Emulator-only build (make EMU_SD=1): the patched mGBA in tools/emu exposes a block device
+// port instead of the SuperCard SD bus. Only for automated UI tests, never for real hardware.
+#define EMUSD_PORT   ((volatile uint32_t*)0x09F00000)
+
+#ifndef NO_SUPERCARD_INIT
+unsigned sdcard_init(t_card_info *info) {
+  if (EMUSD_PORT[6] != 0x53434D55)
+    return SD_ERR_NO_STARTUP;
+  memset(info, 0, sizeof(*info));
+  info->block_cnt = EMUSD_PORT[5];
+  info->sdhc = drv_issdhc = true;
+  memcpy(info->prodname, "EMUSD", 5);
+  return 0;
+}
+unsigned sdcard_reinit() { return 0; }
+#endif
+
+static unsigned emusd_op(uint32_t buffer, uint32_t blocknum, unsigned blkcnt, unsigned op) {
+  EMUSD_PORT[0] = blocknum;
+  EMUSD_PORT[1] = blkcnt;
+  EMUSD_PORT[2] = buffer;
+  EMUSD_PORT[3] = op;
+  return EMUSD_PORT[4];
+}
+
+unsigned sdcard_read_blocks(uint8_t *buffer, uint32_t blocknum, unsigned blkcnt) {
+  return emusd_op((uintptr_t)buffer, blocknum, blkcnt, 1) ? SD_ERR_BADREAD : 0;
+}
+
+unsigned sdcard_write_blocks(const uint8_t *buffer, uint32_t blocknum, unsigned blkcnt) {
+  return emusd_op((uintptr_t)buffer, blocknum, blkcnt, 2) ? SD_ERR_BADWRITE : 0;
+}
+
+#else  // EMU_SD
 
 // Waits for idle and sends a command. Does nothing afterwards
 static bool send_sdcard_command_raw(uint8_t cmd, uint32_t arg) {
@@ -485,3 +522,4 @@ unsigned sdcard_write_blocks(const uint8_t *buffer, uint32_t blocknum, unsigned 
   return SD_ERR_BADWRITE;
 }
 
+#endif  // EMU_SD

@@ -263,8 +263,22 @@ static int main_gba() {
         continue;
       }
 
+      #ifdef EMU_SD
+      const unsigned t0f = frame_count, t0v = REG_VCOUNT;
+      #endif
       menu_render(cframe != prev_frame ? cframe - prev_frame : 1);
       redraw = false;
+      #ifdef EMU_SD
+      {   // Test builds report how many scanlines the render took (228 per frame) to the emulator
+        volatile uint32_t *dbg = (volatile uint32_t*)0x09F00040;
+        // frame_count ticks at V-blank (line 160), so count lines from there.
+        const unsigned v1 = REG_VCOUNT, f1 = frame_count;
+        const int lines = (int)(f1 - t0f) * 228 + (int)((v1 + 68) % 228) - (int)((t0v + 68) % 228);
+        dbg[0] = lines;
+        dbg[1]++;
+        dbg[2] += lines;
+      }
+      #endif
 
       wait_for_vblank();    // Avoid tearing.
       menu_flip();
