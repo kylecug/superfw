@@ -142,11 +142,13 @@ static void anim_to(t_anim *a, int v) {
 
 static void anim_step(t_anim *a) {
   for (unsigned f = 0; f < anim_frames && a->cur != a->tgt; f++) {
+    // Eases out, but never slower than a pixel per frame: the move ends with even 1 pixel steps
+    // (snapping the last bit at once looked like a small bump once the list had almost stopped).
     const int d = a->tgt - a->cur;
-    if (d > -24 && d < 24)
-      a->cur = a->tgt;
-    else
-      a->cur += (d * 5) / 16;
+    int s = (d * 5) / 16;
+    if (s > -16 && s < 16)
+      s = d > 16 ? 16 : d < -16 ? -16 : d;
+    a->cur += s;
   }
   if (a->cur != a->tgt)
     render_busy = true;
@@ -4007,6 +4009,12 @@ bool menu_background(void) {
   // is let go and the cursor rests
   if (curr_pressed_keys() & keyrep)
     art.since = frame_count;
+  // Nor while the list still moves (a tab or folder slide, the scroll after a page turn): reading
+  // the card stops the menu for a moment, on real cards long enough to see the animation stall
+  const unsigned t = smenu.menu_tab;
+  if (list_dx || (t < 3 && (listanim[t].sel.cur != listanim[t].sel.tgt ||
+                            listanim[t].scr.cur != listanim[t].scr.tgt)))
+    art.since = frame_count;
   if (art.resolved || frame_count - art.since < ART_DELAY_FRAMES)
     return false;
 
@@ -5219,6 +5227,10 @@ static void list_transition(void) {
   if (dir && ui_anim) {
     lt_dir = dir;
     lt_t = 0;
+    // The new page takes a few frames to draw and its strips reach the VRAM as they are drawn:
+    // hide the old list and the sprites (selection bar, icons) at once, they would show over the
+    // new page until the next flip. The new list fades in anyway.
+    REG_DISPCNT &= ~0x1400;
   } else if (lt_dir)
     lt_t += MIN(anim_frames, 2);  // Don't skip the slide after a slow load
   if (!ui_anim || lt_t >= LT_FRAMES)
