@@ -162,6 +162,50 @@ static void anim_step(t_anim *a) {
 typedef struct { t_anim a; int key; unsigned serial; } t_glide;
 static unsigned render_serial;                     // Counts the rendered frames
 
+// Pages of the windows (START window tabs and info panels, pop-up tabs) slide in from the side
+// they come from, like the lists do. The key that switches the page sets pane_dir (+1: the next
+// page, it comes from the right). The content is drawn moved and clipped to the window (tile mode).
+#define PANE_DIST      48
+#define PANE_FRAMES    12
+static int pane_dir;
+static int pane_dx, pane_cl, pane_cr;             // Content being drawn: offset and clip (icons)
+typedef struct { int key; unsigned serial; int dir; unsigned t; } t_pane;
+static t_pane sys_pane = { .key = -1 }, pop_pane = { .key = -1 };
+
+static int pane_slide(t_pane *p, int key) {
+  const bool drawn = p->serial + 1 == render_serial;     // (drawn in the previous frame)
+  p->serial = render_serial;
+  if (!drawn || !tilemode)
+    p->dir = 0;
+  else if (key != p->key) {
+    p->dir = ui_anim ? pane_dir : 0;
+    p->t = 0;
+  } else if (p->dir)
+    p->t += MIN(anim_frames, 2);
+  p->key = key;
+  if (p->t >= PANE_FRAMES)
+    p->dir = 0;
+  if (!p->dir)
+    return 0;
+  render_busy = true;
+  const int r = PANE_FRAMES - p->t;          // Ease out (cubic)
+  return p->dir * PANE_DIST * r * r * r / (PANE_FRAMES * PANE_FRAMES * PANE_FRAMES);
+}
+
+static void pane_begin(int dx, int cl, int cr) {
+  pane_dx = dx;
+  pane_cl = cl;
+  pane_cr = cr;
+  if (tilemode)
+    tl_xform(dx, cl, cr);
+}
+
+static void pane_end(void) {
+  pane_dx = 0;
+  if (tilemode)
+    tl_xform(0, 0, SCREEN_WIDTH);
+}
+
 static int glide(t_glide *g, int key, int v) {
   if (g->key != key || g->serial + 1 != render_serial)
     anim_snap(&g->a, v * 16);
@@ -616,6 +660,8 @@ static int list_vy0, list_vy1;    // List viewport (screen lines)
 // Window and blending registers of the tile mode, written at V-blank with the rest (menu_flip)
 static struct {
   uint16_t win0h, win0v, win1h, win1v, winin, winout, bldcnt, bldalpha, bldy;
+  int16_t pane_dx;                // A page slides (tl_xform group): overlay scroll, see menu_flip()
+  uint8_t objwin_y0, objwin_y1;   // and the list viewport (sprite window) then
 } tl_regs;
 static int list_vx1;              // and where the list ends on the right (the info panel follows)
 static int list_dx;               // Horizontal offset of the list (folder and tab transitions)
@@ -1438,6 +1484,7 @@ static int txt_nchap = -1;             // -1: not looked for yet
 // The page under the menu, kept in the scratch SDRAM while the menu is open: the menu is redrawn
 // on top of a copy of it (drawing a turned page takes a while).
 #define TXT_PAGE        (ROM_HISCRATCH_U8 + 0xB10000)
+// (ROM_HISCRATCH_U8 + 0xB20000: 24KB, the strips the tile renderer copies at the V-blank)
 static struct {
   bool ok;
   uint32_t top;
@@ -1836,6 +1883,12 @@ static bool icon_pos(unsigned *x, unsigned y, unsigned *oy, unsigned *prio) {
       yy -= list_sp;
       if (yy + 16 <= list_vy0 || yy >= list_vy1)
         return false;
+    }
+    else if (l == TL_OVL && pane_dx) {
+      const int xx = (int)*x + pane_dx;
+      if (xx < pane_cl || xx + 16 > pane_cr)
+        return false;
+      *x = (unsigned)xx;
     }
     *prio = l == TL_OVL ? 0 : 2;
   }
@@ -2716,6 +2769,8 @@ SIZE_OPT static void popup_tabs(volatile uint8_t *frame, unsigned cur, const uin
   round_fill(frame, hx & ~1, GP_T + 4, hw & ~1, 14, BG_COLOR, true);
   for (unsigned i = 0; i < n; i++)
     draw_text_ovf(msgs[lang_id][tabs[i]], frame, px[i] + 4, GP_T + 2, w[i] - 4);
+  // The page below the tabs slides (pane_end() when the pop-up has been drawn)
+  pane_begin(pane_slide(&pop_pane, spop.pop_num << 8 | cur), GP_L + 2, GP_R - 2);
 }
 
 SIZE_OPT static void render_gbarom_info(volatile uint8_t *frame, const char *dispname,
@@ -3538,12 +3593,16 @@ void render_system(volatile uint8_t *frame) {
   for (unsigned i = 0; i < SysTabCNT; i++)
     draw_text_ovf(msgs[lang_id][sys_tab_msgs[i]], frame, px[i] + 3, SW_TAB_Y + sys_dy, w[i] - 3);
 
+  // The content of the tab slides when the tab (or the info panel) changes
+  pane_begin(pane_slide(&sys_pane, cur << 4 | (cur == SysTabInfo ? smenu.info.selector : 0)),
+             SYS_LEFT + 2, CW_RIGHT - 2);
   if (cur < SetGrpCNT)
     render_sys_settings(frame, cur);
   else if (cur == SysTabTools)
     render_sys_tools(frame);
   else
     render_sys_info(frame);
+  pane_end();
   sys_dy = 0;
 }
 
@@ -5298,6 +5357,7 @@ static void menu_render_tiles(unsigned fcnt) {
     popup_window_rect(&wl, &wt, &wr, &wb);
     drop_objs_in(wl, wt, wr, wb);
     popup_windows[spop.pop_num - 1].render(frame);
+    pane_end();
     spop.anim += fcnt * animspd_lut[anim_speed];
   }
   if (spop.qpop.message && !spop.rtcpop.callback) {
@@ -5347,6 +5407,25 @@ static void menu_render_tiles(unsigned fcnt) {
   tl_regs.winin = (fade_level ? 0x3B : 0x1B) | ((0x3F & ~ovl_off) << 8);
   tl_regs.winout = (list_on ? 0x2B : 0x3F) & ~ovl_off;      // Outside of the viewport: no list, no sprites
 
+  // A page that slides in (START window and pop-up tabs) is drawn where it rests and moved by the
+  // hardware, like the lists: the overlay layer (BG0) is scrolled and only shows in window 0, where
+  // what it shows comes from the page. Window 1 is the page (its uncovered part shows the backdrop,
+  // the window color then). The rest of the overlay shows through BG3 (same map, not scrolled, not
+  // darkened) and the list viewport becomes the sprite window (menu_flip()).
+  int gdx, gcl, gcr, gy0, gy1;
+  tl_regs.pane_dx = 0;
+  if (!ovl_dy && !fade_level && tl_group(&gdx, &gcl, &gcr, &gy0, &gy1)) {
+    tl_regs.pane_dx = gdx;
+    tl_regs.win0h = ((gcl + MAX(gdx, 0)) << 8) | (gcr + MIN(gdx, 0));
+    tl_regs.win0v = (gy0 << 8) | gy1;
+    tl_regs.win1h = (gcl << 8) | gcr;
+    tl_regs.win1v = (gy0 << 8) | gy1;
+    tl_regs.winin = 0x0011 | (0x10 << 8);
+    tl_regs.winout = ((list_on ? 0x2B : 0x3F) & ~0x01) | 0x08 | (list_on ? 0x3E << 8 : 0);
+    tl_regs.objwin_y0 = list_on ? list_vy0 : 0;
+    tl_regs.objwin_y1 = list_on ? list_vy1 : 0;
+  }
+
   tile_commit();
 }
 
@@ -5369,8 +5448,10 @@ void menu_render(unsigned fcnt) {
     video_tiles();
   if (tilemode) {
     menu_render_tiles(fcnt);
+    pane_dir = 0;
     return;
   }
+  pane_dir = 0;
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
 
   // Render the tab menu on top (rows 0..15), highlighting the selected option
@@ -5387,6 +5468,7 @@ void menu_render(unsigned fcnt) {
   if (fullscreen) {
     anim_snap(&win_slide, SYS_WIN_H * 16);
     popup_windows[spop.pop_num - 1].render(frame);
+    pane_end();
     spop.anim += fcnt * animspd_lut[anim_speed];
   } else {
     static const t_mrender_fn renderfns[] = {
@@ -5406,6 +5488,7 @@ void menu_render(unsigned fcnt) {
       popup_window_rect(&l, &t, &r, &b);
       drop_objs_in(l, t, r, b);
       popup_windows[spop.pop_num - 1].render(frame);
+      pane_end();
       spop.anim += fcnt * animspd_lut[anim_speed];
     }
   }
@@ -5460,6 +5543,7 @@ void menu_render(unsigned fcnt) {
 
 void menu_flip() {
   if (tilemode) {
+    tl_flush();
     unsigned n = 0;
     for (unsigned i = 0; i < objnum && n < 128; i++, n++) {
       MEM_OAM[n*4+0] = fobjs[i].y | 0x2000;
@@ -5471,6 +5555,22 @@ void menu_flip() {
       MEM_OAM[n*4+1] = tobjs[i].a1;
       MEM_OAM[n*4+2] = tobjs[i].a2;
     }
+    // The list viewport as the sprite window while a page slides (64x32 sprites, solid tiles)
+    #define OBJWIN_TILE  416        // (sprite VRAM 0x3400, after the strip scratch, see tileui.c)
+    if (tl_regs.pane_dx && tl_regs.objwin_y1 > tl_regs.objwin_y0) {
+      static bool objwin_tiles;
+      if (!objwin_tiles)
+        dma_memset16((void*)(0x06010000 + OBJWIN_TILE * 32), 0x1111, 32 * 32 / 2);
+      objwin_tiles = true;
+      const int y0 = tl_regs.objwin_y0, y1 = tl_regs.objwin_y1;
+      for (int y = y0; y < y1; y += 32)
+        for (int x = 0; x < SCREEN_WIDTH && n < 128; x += 64, n++) {
+          const int sy = MAX(y0, MIN(y, y1 - 32));
+          MEM_OAM[n*4+0] = (sy & 0xFF) | 0x0800 | 0x4000;     // OBJ window, wide
+          MEM_OAM[n*4+1] = x | 0xC000;                        // 64x32
+          MEM_OAM[n*4+2] = OBJWIN_TILE;
+        }
+    }
     for (; n < 128; n++) {
       MEM_OAM[n*4+0] = 0x0200;       // Hidden
       MEM_OAM[n*4+1] = 0;
@@ -5479,16 +5579,32 @@ void menu_flip() {
     REG_BGxVOFS(2) = list_sp & 0x1FF;
     REG_BGxHOFS(2) = (unsigned)(-list_dx) & 0x1FF;
     REG_BGxVOFS(0) = (unsigned)(-ovl_dy) & 0x1FF;
+    REG_BGxHOFS(0) = (unsigned)(-tl_regs.pane_dx) & 0x1FF;
+    static uint16_t pal0;
+    static bool pal0_set;
+    if (tl_regs.pane_dx) {
+      REG_BGxCNT(3) = TL_BG0CNT;
+      REG_BGxHOFS(3) = 0;
+      REG_BGxVOFS(3) = (unsigned)(-ovl_dy) & 0x1FF;
+      if (!pal0_set)
+        pal0 = MEM_PALETTE[0];
+      pal0_set = true;
+      MEM_PALETTE[0] = MEM_PALETTE[BG_COLOR];     // (backdrop)
+    } else if (pal0_set) {
+      MEM_PALETTE[0] = pal0;
+      pal0_set = false;
+    }
     REG_WIN0H = tl_regs.win0h;
     REG_WIN0V = tl_regs.win0v;
     REG_WIN1H = tl_regs.win1h;
     REG_WIN1V = tl_regs.win1v;
     REG_WININ = tl_regs.winin;
     REG_WINOUT = tl_regs.winout;
-    REG_BLDCNT = tl_regs.bldcnt;
+    REG_BLDCNT = tl_regs.pane_dx ? tl_regs.bldcnt & ~0x0008 : tl_regs.bldcnt;   // (BG3: not darkened)
     REG_BLDALPHA = tl_regs.bldalpha;
     REG_BLDY = tl_regs.bldy;
-    REG_DISPCNT = 0x0040 | 0x0100 | 0x0200 | (list_on ? 0x0400 : 0) | 0x1000 | 0x6000;
+    REG_DISPCNT = 0x0040 | 0x0100 | 0x0200 | (list_on ? 0x0400 : 0) | 0x1000 | 0x6000 |
+                  (tl_regs.pane_dx ? 0x0800 | (tl_regs.objwin_y1 ? 0x8000 : 0) : 0);
     return;
   }
   for (unsigned i = 0; i < objnum; i++) {
@@ -6713,10 +6829,14 @@ SIZE_OPT static void keypress_menu_tools(unsigned newkeys) {
 
 // Info tab: left/right switch the info panel, A toggles the temporary flashing permission.
 SIZE_OPT static void keypress_menu_info(unsigned newkeys) {
-  if (newkeys & KEY_BUTTRIGHT)
+  if (newkeys & KEY_BUTTRIGHT) {
     smenu.info.selector = (smenu.info.selector + 1) % 4;
-  if (newkeys & KEY_BUTTLEFT)
+    pane_dir = 1;
+  }
+  if (newkeys & KEY_BUTTLEFT) {
     smenu.info.selector = (smenu.info.selector + 3) % 4;
+    pane_dir = -1;
+  }
   if (newkeys & KEY_BUTTA)
     enable_flashing = !enable_flashing;
 }
@@ -6727,10 +6847,14 @@ SIZE_OPT static void keypress_popup_system(unsigned newkeys) {
     spop.pop_num = POPUP_NONE;
     return;
   }
-  if (newkeys & KEY_BUTTL)
+  if (newkeys & KEY_BUTTL) {
     smenu.sys_tab = (smenu.sys_tab + SysTabCNT - 1) % SysTabCNT;
-  if (newkeys & KEY_BUTTR)
+    pane_dir = -1;
+  }
+  if (newkeys & KEY_BUTTR) {
     smenu.sys_tab = (smenu.sys_tab + 1) % SysTabCNT;
+    pane_dir = 1;
+  }
   if (newkeys & (KEY_BUTTL | KEY_BUTTR))
     smenu.anim_state = 0;
   newkeys &= ~(unsigned)(KEY_BUTTL | KEY_BUTTR);
@@ -6980,10 +7104,14 @@ static void menu_keypress_inner(unsigned newkeys) {
     const int subcnt = popup_windows[spop.pop_num - 1].max_submenu;
     // L/R switch sub-pages, but only in pop-ups that actually have sub-pages
     // (the START menu and the settings window do not use them).
-    if (subcnt > 1 && (newkeys & KEY_BUTTL))
+    if (subcnt > 1 && (newkeys & KEY_BUTTL)) {
       spop.submenu = (spop.submenu + subcnt - 1) % subcnt;
-    if (subcnt > 1 && (newkeys & KEY_BUTTR))
+      pane_dir = -1;
+    }
+    if (subcnt > 1 && (newkeys & KEY_BUTTR)) {
       spop.submenu = (spop.submenu + 1) % subcnt;
+      pane_dir = 1;
+    }
 
     // Close pop-up on B button (the text reader menu handles it itself).
     if ((newkeys & KEY_BUTTB) && !(spop.pop_num == POPUP_TEXT && tmenu.open)) {

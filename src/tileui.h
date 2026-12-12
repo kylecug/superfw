@@ -53,6 +53,13 @@ void tl_begin(void);
 void tl_layer(unsigned layer);
 unsigned tl_cur_layer(void);
 
+// Clips the following commands to the columns [cl, cr) and, with dx != 0, makes them a sliding
+// group (overlay layer, one per frame): drawn where they rest, the flip shows them dx pixels to the
+// right (scrolled overlay, see tl_group()). tl_xform(0, 0, 240) is the default.
+void tl_xform(int dx, int cl, int cr);
+// The sliding group of this frame: offset, clip columns [cl, cr) and rows [y0, y1). False: none.
+bool tl_group(int *dx, int *cl, int *cr, int *y0, int *y1);
+
 // Recording. Y ranges are [y0, y1), clip rows are [cy0, cy1).
 void tl_rect(int x0, int x1, int y0, int y1, unsigned color8);
 // Vertical gradient over the palette nibbles nib0 .. nib0 + shades - 1 (dithered between them).
@@ -65,6 +72,9 @@ void tl_text(const char *s, int x, int y, unsigned skip, unsigned maxcols, unsig
 // commands recorded since). list_sp is the list scroll (content line at the top of the viewport is
 // list_y0 + list_sp), list_y0/list_y1 the viewport (screen lines). A negative list_y1 hides the list.
 void tl_commit(int list_sp, int list_y0, int list_y1);
+
+// Copies the strips rasterized since the last call to the VRAM (call it in the V-blank).
+void tl_flush(void);
 
 // Forgets what the VRAM holds (everything is rasterized again), and writes the maps.
 void tl_reset_vram(void);

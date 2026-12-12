@@ -69,6 +69,8 @@ typedef struct {
   int32_t ry0, ry1;         // Rows actually touched (shape rows clipped)
   uint16_t rowmask, skip;   // TEXT
   uint16_t maxcols;
+  uint8_t cl, cr;           // ROUND/RBOX: horizontal clip [cl, cr) (cr 0: 256)
+  uint8_t grp;              // Part of the sliding group (tl_xform())
   uint16_t stroff;          // TEXT: offset in the string arena
   int16_t coloff;           // TEXT: offset in the column arena (-1: not decoded yet)
   uint32_t hash;
@@ -83,11 +85,15 @@ static char strarena[TL_STRBYTES] __attribute__((section(".ewram")));
 static uint16_t colarena[TL_COLWORDS] __attribute__((section(".ewram")));
 static unsigned ncmds, strused, colused;
 static unsigned curlayer = TL_PAGE;
+static int xcl = 0, xcr = SCREEN_W;   // tl_xform(): clip of the next commands
+static int grp_dx;                    // tl_xform(): the next commands slide (0: they don't)
+static int grp_shift, grp_cl, grp_cr; // The sliding group of this frame: offset, clip and rows
+static int grp_y0, grp_y1;
 
 static uint8_t nibmap[256] __attribute__((section(".ewram")));          // Menu color (8 bit index) -> nibble
 
 // What the VRAM holds: hash of the commands each strip was rasterized from.
-static uint32_t page_hash[SCREEN_STRIPS], ovl_hash[SCREEN_STRIPS];
+static uint32_t page_hash[SCREEN_STRIPS] __attribute__((section(".ewram"))), ovl_hash[SCREEN_STRIPS] __attribute__((section(".ewram")));
 static int32_t slot_vs[TL_SLOTS];    // List: virtual strip held by each slot (-1: none)
 static uint32_t slot_hash[TL_SLOTS];
 static int8_t maprow_slot[32];       // List: slot each map row points to
@@ -98,6 +104,16 @@ static int prev_lo = 0, prev_hi = -1;   // List: strips shown by the previous co
 // and has no problem with word accesses).
 #define strip   ((uint32_t*)0x06013000)
 #define STRIP_WORDS  (TL_STRIP_TILES * 8)
+
+// The rasterized strips are kept aside and copied to the VRAM at the V-blank (tl_flush(), from the
+// flip): copying them as they were drawn showed half updated windows and texts whenever a frame
+// took longer than a frame to draw. They wait in the SDRAM (the EWRAM is full, the copy of a full
+// staging area takes about 20 scanlines of the V-blank). When more strips change than fit (a new
+// page: the old layers are hidden then) the rest go to the VRAM right away.
+#define TL_STAGE     24
+#define stage        ((volatile uint32_t (*)[STRIP_WORDS])(ROM_HISCRATCH_U8 + 0xB20000))
+static volatile void *stage_dst[TL_STAGE] __attribute__((section(".ewram")));
+static unsigned nstaged;
 static uint16_t coltmp[SCREEN_W] __attribute__((section(".ewram")));
 
 static const uint8_t round_inset[4] = { 3, 2, 1, 1 };
@@ -123,6 +139,8 @@ void tl_begin(void) {
   if (strused > tl_hw[2]) tl_hw[2] = strused;
   #endif
   ncmds = strused = colused = 0;
+  xcl = 0; xcr = SCREEN_W; grp_dx = grp_shift = 0;
+  grp_y0 = SCREEN_STRIPS * 8; grp_y1 = 0;
 }
 
 void tl_layer(unsigned layer) {
@@ -133,6 +151,26 @@ unsigned tl_cur_layer(void) {
   return curlayer;
 }
 
+void tl_xform(int dx, int cl, int cr) {
+  grp_dx = dx;
+  if (dx) {
+    grp_shift = dx;
+    grp_cl = cl < 0 ? 0 : cl;
+    grp_cr = cr > SCREEN_W ? SCREEN_W : cr;
+  }
+  xcl = cl < 0 ? 0 : cl;
+  xcr = cr > SCREEN_W ? SCREEN_W : cr;
+}
+
+bool tl_group(int *dx, int *cl, int *cr, int *y0, int *y1) {
+  if (!grp_shift || grp_y1 <= grp_y0)
+    return false;
+  *dx = grp_shift; *cl = grp_cl; *cr = grp_cr;
+  *y0 = grp_y0 < 0 ? 0 : grp_y0;
+  *y1 = grp_y1 > SCREEN_STRIPS * 8 ? SCREEN_STRIPS * 8 : grp_y1;
+  return true;
+}
+
 static t_tcmd *newcmd(unsigned type, int ry0, int ry1) {
   if (ncmds >= TL_NCMDS || ry1 <= ry0)
     return NULL;
@@ -141,6 +179,13 @@ static t_tcmd *newcmd(unsigned type, int ry0, int ry1) {
   c->layer = curlayer;
   c->ry0 = ry0;
   c->ry1 = ry1;
+  c->cl = xcl;
+  c->cr = xcr;
+  c->grp = grp_dx && curlayer == TL_OVL;
+  if (c->grp) {
+    if (ry0 < grp_y0) grp_y0 = ry0;
+    if (ry1 > grp_y1) grp_y1 = ry1;
+  }
   return c;
 }
 
@@ -152,12 +197,13 @@ static uint32_t cmd_hash(const t_tcmd *c) {
   h = mix(h, c->y1);
   h = mix(h, c->ry0);
   h = mix(h, c->ry1);
+  h = mix(h, c->cl | (c->cr << 8));
   return h;
 }
 
 void tl_rect(int x0, int x1, int y0, int y1, unsigned color8) {
-  if (x0 < 0) x0 = 0;
-  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x0 < xcl) x0 = xcl;
+  if (x1 > xcr) x1 = xcr;
   if (x1 <= x0)
     return;
   t_tcmd *c = newcmd(TC_RECT, y0, y1);
@@ -171,8 +217,8 @@ void tl_rect(int x0, int x1, int y0, int y1, unsigned color8) {
 }
 
 void tl_grad(int x0, int x1, int y0, int y1, unsigned nib0, unsigned shades) {
-  if (x0 < 0) x0 = 0;
-  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x0 < xcl) x0 = xcl;
+  if (x1 > xcr) x1 = xcr;
   if (x1 <= x0 || y1 <= y0 || !shades)
     return;
   t_tcmd *c = newcmd(TC_GRAD, y0, y1);
@@ -226,17 +272,17 @@ static unsigned copy_hash(char *dst, const char *src, unsigned max, uint32_t *ha
 
 void tl_text(const char *s, int x, int y, unsigned skip, unsigned maxcols, unsigned rowmask, unsigned color8) {
   rowmask &= 0xFFFF;
-  if (!rowmask || !*s || x >= SCREEN_W)
+  if (!rowmask || !*s || x >= xcr)
     return;
-  if (x < 0) {
-    skip += -x;
-    if (maxcols <= (unsigned)-x)
+  if (x < xcl) {
+    skip += xcl - x;
+    if (maxcols <= (unsigned)(xcl - x))
       return;
-    maxcols -= -x;
-    x = 0;
+    maxcols -= xcl - x;
+    x = xcl;
   }
-  if (maxcols > (unsigned)(SCREEN_W - x))
-    maxcols = SCREEN_W - x;
+  if (maxcols > (unsigned)(xcr - x))
+    maxcols = xcr - x;
 
   int lo = 0, hi = 15;
   while (!(rowmask & (1U << lo))) lo++;
@@ -268,11 +314,14 @@ void tl_text(const char *s, int x, int y, unsigned skip, unsigned maxcols, unsig
 }
 
 // ---- Rasterization -------------------------------------------------------------------------------
+// Horizontal clip of the command being rasterized
+static int span_l = 0, span_r = SCREEN_W;
+
 // Fills the pixels [x0, x1) of strip row r.
 ARM_CODE IWRAM_CODE NOINLINE
 static void sb_span(unsigned r, int x0, int x1, uint32_t cw) {
-  if (x0 < 0) x0 = 0;
-  if (x1 > SCREEN_W) x1 = SCREEN_W;
+  if (x0 < span_l) x0 = span_l;
+  if (x1 > span_r) x1 = span_r;
   if (x1 <= x0)
     return;
   const int t0 = x0 >> 3, t1 = (x1 - 1) >> 3;
@@ -292,21 +341,56 @@ static void sb_span(unsigned r, int x0, int x1, uint32_t cw) {
 }
 
 // Text: the glyph columns (bit j = cell row j) for the strip rows [sy, sy + 8).
+// Works a tile (8 pixels, one 32-bit word) at a time: gathers the 8 column bits, widens them to
+// a nibble mask and writes the word once.
+static const uint32_t nib_expand[16] = {
+  0x0000, 0x000F, 0x00F0, 0x00FF, 0x0F00, 0x0F0F, 0x0FF0, 0x0FFF,
+  0xF000, 0xF00F, 0xF0F0, 0xF0FF, 0xFF00, 0xFF0F, 0xFFF0, 0xFFFF };
+
 ARM_CODE IWRAM_CODE NOINLINE
 static void sb_text(const uint16_t *cols, unsigned n, int x, int celly, unsigned rowmask, int sy, unsigned nib) {
-  for (unsigned r = 0; r < 8; r++) {
-    const int j = sy + (int)r - celly;
-    if (j < 0 || j > 15 || !(rowmask & (1U << j)))
-      continue;
-    const unsigned bit = 1U << j;
-    uint32_t *row = &strip[r];
-    for (unsigned i = 0; i < n; i++) {
-      if (cols[i] & bit) {
-        const unsigned px = x + i;
-        uint32_t *w = &row[(px >> 3) * 8];
-        const unsigned sh = (px & 7) * 4;
-        *w = (*w & ~(0xFU << sh)) | (nib << sh);
+  const int sh = sy - celly;     // glyph row = strip row + sh
+  unsigned rm = sh >= 0 ? rowmask >> sh : rowmask << -sh;
+  rm &= 0xFF;
+  if (!rm || !n)
+    return;
+  const uint32_t nw = nib * 0x11111111U;
+  const int t0 = x >> 3, t1 = (x + (int)n - 1) >> 3;
+  uint32_t *w = &strip[t0 * 8];
+  for (int t = t0; t <= t1; t++, w += 8) {
+    const int base = t * 8 - x;
+    const uint16_t *c = &cols[base];
+    uint32_t lo = 0, hi = 0;
+    if (base >= 0 && base + 8 <= (int)n) {
+      #define CB(k) ((sh >= 0 ? c[k] >> sh : c[k] << -sh) & rm)
+      lo = CB(0) | CB(1) << 8 | CB(2) << 16 | CB(3) << 24;
+      hi = CB(4) | CB(5) << 8 | CB(6) << 16 | CB(7) << 24;
+      #undef CB
+    } else {
+      for (int k = 0; k < 8; k++) {
+        if (base + k < 0 || base + k >= (int)n)
+          continue;
+        const uint32_t v = (sh >= 0 ? c[k] >> sh : c[k] << -sh) & rm;
+        if (k < 4) lo |= v << (k * 8); else hi |= v << ((k - 4) * 8);
       }
+    }
+    if (!(lo | hi))
+      continue;
+    // 8x8 bit transpose: byte k = column k (bit r = row r)  ->  byte r = row r (bit k = column k).
+    uint32_t q;
+    q = (lo ^ (lo >> 7)) & 0x00AA00AA;  lo ^= q ^ (q << 7);
+    q = (hi ^ (hi >> 7)) & 0x00AA00AA;  hi ^= q ^ (q << 7);
+    q = (lo ^ (lo >> 14)) & 0x0000CCCC; lo ^= q ^ (q << 14);
+    q = (hi ^ (hi >> 14)) & 0x0000CCCC; hi ^= q ^ (q << 14);
+    q = (lo & 0x0F0F0F0F) | ((hi << 4) & 0xF0F0F0F0);
+    hi = ((lo >> 4) & 0x0F0F0F0F) | (hi & 0xF0F0F0F0);
+    lo = q;
+    for (unsigned r = 0; r < 8; r++) {
+      const unsigned bits = ((r < 4 ? lo : hi) >> ((r & 3) * 8)) & 0xFF;
+      if (!bits)
+        continue;
+      const uint32_t m = nib_expand[bits & 15] | (nib_expand[bits >> 4] << 16);
+      w[r] = (w[r] & ~m) | (nw & m);
     }
   }
 }
@@ -315,6 +399,8 @@ static void raster_cmd(t_tcmd *c, int sy) {
   const int ra = c->ry0 > sy ? c->ry0 : sy;
   const int rb = c->ry1 < sy + 8 ? c->ry1 : sy + 8;
   const uint32_t cw = c->col * 0x11111111U;
+  span_l = c->cl;
+  span_r = c->cr ? c->cr : 256;
 
   switch (c->type) {
   case TC_RECT:
@@ -391,17 +477,41 @@ static void raster_cmd(t_tcmd *c, int sy) {
 }
 
 // Rasterizes the rows [sy, sy + 8) of a layer and copies the strip to the VRAM.
+void tl_flush(void) {
+  for (unsigned i = 0; i < nstaged; i++)
+    dma_memcpy32(stage_dst[i], (const void*)stage[i], STRIP_WORDS);
+  nstaged = 0;
+}
+
+// Commands of each screen strip of the layer being committed (built by commit_screen())
+#define TL_BUCKET  400
+static uint8_t bucket[TL_BUCKET] __attribute__((section(".ewram")));
+static uint16_t bucket_at[SCREEN_STRIPS + 1] __attribute__((section(".ewram")));
+static bool bucket_ok;
+
 static void raster_strip(unsigned layer, int sy, volatile void *dst) {
   #ifdef EMU_SD
   PROF_DBG[4]++;
   #endif
+  const unsigned si = sy >> 3;
+  const bool bk = bucket_ok && si < SCREEN_STRIPS;
+  const unsigned kb = bk ? bucket_at[si] : 0, ke = bk ? bucket_at[si + 1] : ncmds;
   dma_memset16(strip, 0, STRIP_WORDS * 2);
-  for (unsigned i = 0; i < ncmds; i++) {
-    t_tcmd *c = &cmds[i];
+  for (unsigned k = kb; k < ke; k++) {
+    t_tcmd *c = &cmds[bk ? bucket[k] : k];
     if (c->layer == layer && c->ry0 < sy + 8 && c->ry1 > sy)
       raster_cmd(c, sy);
   }
-  dma_memcpy32(dst, strip, STRIP_WORDS);
+  // (a strip rasterized twice before the flip: the newer one replaces the staged one)
+  unsigned i = 0;
+  while (i < nstaged && stage_dst[i] != dst)
+    i++;
+  if (i < TL_STAGE) {
+    if (i == nstaged)
+      stage_dst[nstaged++] = dst;
+    dma_memcpy32(stage[i], strip, STRIP_WORDS);
+  } else
+    dma_memcpy32(dst, strip, STRIP_WORDS);
 }
 
 // Hashes of the strips [s0, s0 + n) of a layer (by the commands that touch them).
@@ -425,12 +535,38 @@ static void strip_hashes(unsigned layer, int s0, unsigned n, uint32_t *h) {
 static void commit_screen(unsigned layer, uint32_t *stored, volatile uint8_t *tiles) {
   uint32_t h[SCREEN_STRIPS];
   strip_hashes(layer, 0, SCREEN_STRIPS, h);
+  // Bucket the commands by strip (counting sort, the command order is kept)
+  uint16_t cnt[SCREEN_STRIPS + 1];
+  memset(cnt, 0, sizeof(cnt));
+  for (unsigned k = 0; k < ncmds; k++) {
+    const t_tcmd *c = &cmds[k];
+    if (c->layer != layer || c->ry1 <= 0 || c->ry0 >= SCREEN_STRIPS * 8)
+      continue;
+    const int a = c->ry0 < 0 ? 0 : c->ry0 >> 3, b = MIN((c->ry1 - 1) >> 3, SCREEN_STRIPS - 1);
+    for (int i = a; i <= b; i++)
+      cnt[i + 1]++;
+  }
+  for (unsigned i = 0; i < SCREEN_STRIPS; i++)
+    cnt[i + 1] += cnt[i];
+  bucket_ok = cnt[SCREEN_STRIPS] <= TL_BUCKET;
+  if (bucket_ok) {
+    memcpy(bucket_at, cnt, sizeof(cnt));
+    for (unsigned k = 0; k < ncmds; k++) {
+      const t_tcmd *c = &cmds[k];
+      if (c->layer != layer || c->ry1 <= 0 || c->ry0 >= SCREEN_STRIPS * 8)
+        continue;
+      const int a = c->ry0 < 0 ? 0 : c->ry0 >> 3, b = MIN((c->ry1 - 1) >> 3, SCREEN_STRIPS - 1);
+      for (int i = a; i <= b; i++)
+        bucket[cnt[i]++] = k;
+    }
+  }
   for (unsigned s = 0; s < SCREEN_STRIPS; s++) {
     if (h[s] != stored[s]) {
       raster_strip(layer, s * 8, &tiles[s * TL_STRIP_BYTES]);
       stored[s] = h[s];
     }
   }
+  bucket_ok = false;
 }
 
 static void map_list_row(unsigned m, unsigned slot) {
@@ -505,6 +641,7 @@ void tl_commit(int list_sp, int list_y0, int list_y1) {
 }
 
 void tl_reset_vram(void) {
+  nstaged = 0;
   // Maps: page and overlay are a 30x20 row major tile sheet, the rest of the overlay is blank.
   for (unsigned r = 0; r < 32; r++)
     for (unsigned c = 0; c < 32; c++) {
