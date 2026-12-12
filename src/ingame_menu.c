@@ -1662,7 +1662,7 @@ bool action_images_menu() {
     return false;
   }
   // Back to the picture seen last
-  img_cur = txt_pos_load(img_dir);
+  img_cur = img_pos_load(img_dir);
   if (img_cur >= img_cnt)
     img_cur = 0;
   if (!img_show(img_cur, cur_fb, true)) {
@@ -1712,7 +1712,7 @@ void imagekey(uint16_t keyp) {
   set_supercard_mode(MAPPED_SDRAM, true, true);
   if (img_go(n, true)) {
     img_cur = n;
-    txt_pos_save(img_dir, n);
+    img_pos_save(img_dir, n);
   }
   set_supercard_mode(MAPPED_SDRAM, true, false);
 }

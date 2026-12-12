@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include "common.h"
 #include "txtview.h"
 #include "utf_util.h"
 #include "fonts/font_render.h"
@@ -11,6 +12,7 @@
 
 #define TXTPOS_FILE      "/.superfw/txtpos.bin"
 #define TXTPOS_COUNT     64
+#define IMGPOS_FILE      "/.superfw/imgpos.bin"
 
 // Length of the UTF-8 sequence starting at off, 0 if it is not valid (or it is cut by the end).
 static unsigned seq_len(const t_txtsrc *s, unsigned off, int c) {
@@ -145,14 +147,55 @@ uint32_t txt_path_hash(const char *s) {
   return h ? h : 1;
 }
 
+// Small state files (positions, settings, bookmarks) are never truncated in place: the new contents
+// go to "<file>.tmp", then replace the file. A power off in the middle leaves either the old file or
+// the complete new one (as the .tmp, which the readers fall back to).
+#define TMP_SUFFIX       ".tmp"
+
+static void tmp_name(char *out, const char *path) {
+  strcpy(out, path);
+  strcat(out, TMP_SUFFIX);
+}
+
+bool txt_file_open(FIL *fd, const char *path) {
+  char tmp[64];
+  if (FR_OK == f_open(fd, path, FA_READ))
+    return true;
+  if (strlen(path) + sizeof(TMP_SUFFIX) > sizeof(tmp))
+    return false;
+  tmp_name(tmp, path);
+  return FR_OK == f_open(fd, tmp, FA_READ);
+}
+
+bool txt_file_save(const char *path, const void *data, unsigned len) {
+  char tmp[64];
+  if (strlen(path) + sizeof(TMP_SUFFIX) > sizeof(tmp))
+    return false;
+  tmp_name(tmp, path);
+  // (a .tmp left by a power off between the unlink and the rename is the only copy: keep it)
+  f_rename(tmp, path);
+
+  FIL fd;
+  if (FR_OK != f_open(&fd, tmp, FA_WRITE | FA_CREATE_ALWAYS))
+    return false;
+  UINT wr = 0;
+  const bool ok = FR_OK == f_write(&fd, data, len, &wr) && wr == len;
+  if (FR_OK != f_close(&fd) || !ok) {
+    f_unlink(tmp);
+    return false;
+  }
+  f_unlink(path);
+  return FR_OK == f_rename(tmp, path);
+}
+
 typedef struct {
   uint32_t hash, off;
 } t_txtpos;
 
-static unsigned txtpos_read(t_txtpos *tbl) {
+static unsigned pos_read(const char *file, t_txtpos *tbl) {
   FIL fd;
   UINT rd = 0;
-  if (FR_OK != f_open(&fd, TXTPOS_FILE, FA_READ))
+  if (!txt_file_open(&fd, file))
     return 0;
   if (FR_OK != f_read(&fd, tbl, TXTPOS_COUNT * sizeof(t_txtpos), &rd))
     rd = 0;
@@ -160,19 +203,20 @@ static unsigned txtpos_read(t_txtpos *tbl) {
   return rd / sizeof(t_txtpos);
 }
 
-uint32_t txt_pos_load(const char *path) {
+static bool pos_find(const char *file, uint32_t h, uint32_t *off) {
   t_txtpos tbl[TXTPOS_COUNT];
-  const unsigned n = txtpos_read(tbl);
-  const uint32_t h = txt_path_hash(path);
+  const unsigned n = pos_read(file, tbl);
   for (unsigned i = 0; i < n; i++)
-    if (tbl[i].hash == h)
-      return tbl[i].off;
-  return 0;
+    if (tbl[i].hash == h) {
+      *off = tbl[i].off;
+      return true;
+    }
+  return false;
 }
 
-void txt_pos_save(const char *path, uint32_t off) {
+static void pos_save(const char *file, const char *path, uint32_t off) {
   t_txtpos tbl[TXTPOS_COUNT + 1];
-  const unsigned n = txtpos_read(&tbl[1]);
+  const unsigned n = pos_read(file, &tbl[1]);
   const uint32_t h = txt_path_hash(path);
   // This file first, then the others (without the old entry of this file)
   unsigned cnt = 1;
@@ -181,13 +225,31 @@ void txt_pos_save(const char *path, uint32_t off) {
   for (unsigned i = 1; i <= n && cnt < TXTPOS_COUNT; i++)
     if (tbl[i].hash != h)
       tbl[cnt++] = tbl[i];
+  txt_file_save(file, tbl, cnt * sizeof(t_txtpos));
+}
 
-  FIL fd;
-  if (FR_OK != f_open(&fd, TXTPOS_FILE, FA_WRITE | FA_CREATE_ALWAYS))
-    return;
-  UINT wr;
-  f_write(&fd, tbl, cnt * sizeof(t_txtpos), &wr);
-  f_close(&fd);
+uint32_t txt_pos_load(const char *path) {
+  uint32_t off = 0;
+  pos_find(TXTPOS_FILE, txt_path_hash(path), &off);
+  return off;
+}
+
+void txt_pos_save(const char *path, uint32_t off) {
+  pos_save(TXTPOS_FILE, path, off);
+}
+
+// The picture guides keep their own table (they used to share the text one, and pushed books out
+// of it): look there first, then in the text table for places saved by older versions.
+uint32_t img_pos_load(const char *dir) {
+  const uint32_t h = txt_path_hash(dir);
+  uint32_t off = 0;
+  if (!pos_find(IMGPOS_FILE, h, &off))
+    pos_find(TXTPOS_FILE, h, &off);
+  return off;
+}
+
+void img_pos_save(const char *dir, uint32_t idx) {
+  pos_save(IMGPOS_FILE, dir, idx);
 }
 
 #define TXTCFG_FILE      "/.superfw/txtcfg.bin"
@@ -197,7 +259,7 @@ uint32_t txt_cfg_load(void) {
   FIL fd;
   UINT rd = 0;
   uint32_t v = 0xFFFFFFFF;
-  if (FR_OK != f_open(&fd, TXTCFG_FILE, FA_READ))
+  if (!txt_file_open(&fd, TXTCFG_FILE))
     return v;
   if (FR_OK != f_read(&fd, &v, sizeof(v), &rd) || rd != sizeof(v))
     v = 0xFFFFFFFF;
@@ -206,12 +268,7 @@ uint32_t txt_cfg_load(void) {
 }
 
 void txt_cfg_save(uint32_t v) {
-  FIL fd;
-  if (FR_OK != f_open(&fd, TXTCFG_FILE, FA_WRITE | FA_CREATE_ALWAYS))
-    return;
-  UINT wr;
-  f_write(&fd, &v, sizeof(v), &wr);
-  f_close(&fd);
+  txt_file_save(TXTCFG_FILE, &v, sizeof(v));
 }
 
 #define PLAYTIME_FILE    "/.superfw/playtime.bin"

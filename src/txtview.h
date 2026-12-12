@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "fatfs/ff.h"
+
 // The text being read: its bytes are read through a callback (the text can live in SDRAM or be
 // read from the SD card a chunk at a time).
 typedef struct {
@@ -38,9 +40,19 @@ bool txt_is_utf8(const uint8_t *buf, unsigned len);
 // Identifies a file (FNV-1a of its path, never 0).
 uint32_t txt_path_hash(const char *path);
 
+// Small state files: saved to "<path>.tmp" first, then put in place of the file, so a power off
+// never leaves a truncated file. txt_file_open opens the file (or the .tmp if the power went off
+// between the two steps) for reading.
+bool txt_file_save(const char *path, const void *data, unsigned len);
+bool txt_file_open(FIL *fd, const char *path);
+
 // Reading positions, kept per file in /.superfw/txtpos.bin (most recent first).
 uint32_t txt_pos_load(const char *path);
 void txt_pos_save(const char *path, uint32_t off);
+
+// Picture shown last in each picture guide (folder), /.superfw/imgpos.bin.
+uint32_t img_pos_load(const char *dir);
+void img_pos_save(const char *dir, uint32_t idx);
 
 // Reader settings, /.superfw/txtcfg.bin (0xFFFFFFFF from load: nothing saved yet).
 uint32_t txt_cfg_load(void);

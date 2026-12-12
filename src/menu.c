@@ -4199,7 +4199,7 @@ SIZE_OPT static void txt_marks_load(void) {
   txt_marks.hash = txt_path_hash(txt.path);
   FIL fd;
   UINT rd = 0;
-  if (FR_OK != f_open(&fd, TXTMARKS_FILE, FA_READ))
+  if (!txt_file_open(&fd, TXTMARKS_FILE))
     return;
   if (FR_OK != f_read(&fd, recs, sizeof(recs), &rd))
     rd = 0;
@@ -4214,7 +4214,7 @@ SIZE_OPT static void txt_marks_save(void) {
   t_txtmarks recs[TXTMARKS_RECS + 1];
   FIL fd;
   UINT rd = 0;
-  if (FR_OK == f_open(&fd, TXTMARKS_FILE, FA_READ)) {
+  if (txt_file_open(&fd, TXTMARKS_FILE)) {
     if (FR_OK != f_read(&fd, &recs[1], TXTMARKS_RECS * sizeof(t_txtmarks), &rd))
       rd = 0;
     f_close(&fd);
@@ -4225,11 +4225,7 @@ SIZE_OPT static void txt_marks_save(void) {
   for (unsigned i = 1; i <= rd / sizeof(t_txtmarks) && cnt < TXTMARKS_RECS; i++)
     if (recs[i].hash != txt_marks.hash)
       recs[cnt++] = recs[i];
-  if (FR_OK != f_open(&fd, TXTMARKS_FILE, FA_WRITE | FA_CREATE_ALWAYS))
-    return;
-  UINT wr;
-  f_write(&fd, recs, cnt * sizeof(t_txtmarks), &wr);
-  f_close(&fd);
+  txt_file_save(TXTMARKS_FILE, recs, cnt * sizeof(t_txtmarks));
 }
 
 // The menu window, in the middle of the page (taller for the lists).
