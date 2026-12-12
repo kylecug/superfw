@@ -33,6 +33,7 @@
 
 #include "directsave.h"
 #include "txtview.h"
+#include "imgutil.h"
 
 #define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
@@ -1424,35 +1425,6 @@ static unsigned img_zoom;               // 0: fit, 1: original size, 2: double s
 static unsigned img_vx, img_vy;         // Top left of the part on screen
 #define IMG_PAN      16
 
-static inline bool img_dig(char c) { return c >= '0' && c <= '9'; }
-
-// Natural order, case does not matter
-static int img_cmp(const char *a, const char *b) {
-  while (*a && *b) {
-    if (img_dig(*a) && img_dig(*b)) {
-      unsigned x = 0, y = 0;
-      while (img_dig(*a)) x = x * 10 + *a++ - '0';
-      while (img_dig(*b)) y = y * 10 + *b++ - '0';
-      if (x != y)
-        return x < y ? -1 : 1;
-    } else {
-      const int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a, cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
-      if (ca != cb)
-        return ca < cb ? -1 : 1;
-      a++;
-      b++;
-    }
-  }
-  return *a ? 1 : *b ? -1 : 0;
-}
-
-static unsigned img_u(unsigned o, unsigned n) {
-  unsigned v = 0;
-  for (unsigned i = 0; i < n; i++)
-    v |= img_row[o + i] << (8 * i);
-  return v;
-}
-
 static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
   return (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10;
 }
@@ -1461,17 +1433,12 @@ static unsigned img_rgb(unsigned r, unsigned g, unsigned b) {
 static bool img_draw(uint8_t *fb, bool fresh) {
   static const uint8_t bay[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
   UINT rd = 0;
-  if (FR_OK != f_read(&img_fd, img_row, 54, &rd) || rd != 54 || img_row[0] != 'B' || img_row[1] != 'M')
+  t_bmpinfo bi;
+  if (FR_OK != f_read(&img_fd, img_row, BMP_HDR_LEN, &rd) || !bmp_parse(img_row, rd, &bi))
     return false;
-  const unsigned off = img_u(10, 4), dib = img_u(14, 4), bpp = img_u(28, 2), comp = img_u(30, 4);
-  int w = (int)img_u(18, 4), h = (int)img_u(22, 4);
-  const bool top = h < 0;
-  if (top)
-    h = -h;
-  if (dib < 40 || w <= 0 || w > 8192 || h <= 0 || h > 4096 || img_u(26, 2) != 1 ||
-      !(comp == 0 || (comp == 3 && bpp == 32)) || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
-    return false;
-  const unsigned stride = ((w * bpp + 31) / 32) * 4;
+  const unsigned off = bi.off, dib = bi.dib, bpp = bi.bpp, stride = bi.stride, w = bi.w, h = bi.h;
+  const bool top = bi.top;
+  const uint8_t coff[3] = { bi.ro, bi.go, bi.bo };
   if (fresh) {
     img_zoom = (w > SCREEN_WIDTH || h > SCREEN_HEIGHT) ? 1 : 0;
     img_vx = w > SCREEN_WIDTH ? (w - SCREEN_WIDTH) / 2 : 0;
@@ -1484,9 +1451,7 @@ static bool img_draw(uint8_t *fb, bool fresh) {
   // Palette: the file's own, or the color cube (and a black border)
   unsigned border = 0;
   if (bpp <= 8) {
-    unsigned n = img_u(46, 4);
-    if (!n || n > (1U << bpp))
-      n = 1U << bpp;
+    const unsigned n = bi.npal;
     if (FR_OK != f_lseek(&img_fd, 14 + dib) || FR_OK != f_read(&img_fd, img_row, n * 4, &rd) || rd != n * 4)
       return false;
     unsigned dark = ~0U, bright = 0;
@@ -1557,7 +1522,7 @@ static bool img_draw(uint8_t *fb, bool fresh) {
             const unsigned t = bay[(y & 3) * 4 + (x & 3)], o = sx * (bpp / 8);
             c = 0;
             for (unsigned ch = 0; ch < 3; ch++) {
-              unsigned l = (((img_row[o + 2 - ch] * 321) >> 10) + t) >> 4;     // (R first: R*36 + G*6 + B)
+              unsigned l = (((img_row[o + coff[ch]] * 321) >> 10) + t) >> 4;   // (R first: R*36 + G*6 + B)
               c = c * 6 + (l > 5 ? 5 : l);
             }
           }
@@ -1648,7 +1613,7 @@ bool action_images_menu() {
       unsigned i = img_cnt++;
       strcpy(img_names[i], img_fno.fname);
       // (insertion sort)
-      for (; i > 0 && img_cmp(img_names[i - 1], img_names[i]) > 0; i--) {
+      for (; i > 0 && natural_cmp(img_names[i - 1], img_names[i]) > 0; i--) {
         char tmp[IMG_NAMELEN];
         strcpy(tmp, img_names[i]);
         strcpy(img_names[i], img_names[i - 1]);

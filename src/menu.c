@@ -28,6 +28,7 @@
 #include "utf_util.h"
 #include "fonts/font_render.h"
 #include "txtview.h"
+#include "imgutil.h"
 #include "tjpgd/tjpgd.h"
 #include "nanoprintf.h"
 #include "messages.h"
@@ -4391,30 +4392,21 @@ static void img_put(unsigned x, unsigned y, unsigned c) {
 // BMP to BGR555 in IMG_RGB. Returns false if it is not supported.
 SIZE_OPT static bool img_bmp(void) {
   const unsigned len = img.len;
-  if (len < 54 || ib(0) != 'B' || ib(1) != 'M')
+  uint8_t hdr[BMP_HDR_LEN];
+  const unsigned hl = MIN(len, (unsigned)BMP_HDR_LEN);
+  for (unsigned i = 0; i < hl; i++)
+    hdr[i] = ib(i);
+  t_bmpinfo bi;
+  if (!bmp_parse(hdr, hl, &bi))
     return false;
-  const unsigned off = i32(10), dib = i32(14), bpp = i16(28), comp = i32(30);
-  int w = (int)i32(18), h = (int)i32(22);
-  const bool top = h < 0;
-  if (top)
-    h = -h;
-  if (dib < 40 || w <= 0 || h <= 0 || w > 8192 || h > 8192 || i16(26) != 1 ||
-      !(comp == 0 || (comp == 3 && bpp == 32)) ||
-      !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24 || bpp == 32))
-    return false;
-  const unsigned stride = ((w * bpp + 31) / 32) * 4;
+  const unsigned off = bi.off, bpp = bi.bpp, stride = bi.stride, w = bi.w, h = bi.h;
   if (off >= len || off + (unsigned long long)stride * h > len)
     return false;
-  if (bpp <= 8) {
-    unsigned n = i32(46);
-    if (!n || n > (1U << bpp))
-      n = 1U << bpp;
-    for (unsigned i = 0; i < n; i++) {
-      const unsigned o = 14 + dib + i * 4;
-      if (o + 3 >= len)
-        return false;
-      img.src[i] = img_rgb(ib(o + 2), ib(o + 1), ib(o));
-    }
+  for (unsigned i = 0; i < bi.npal; i++) {
+    const unsigned o = 14 + bi.dib + i * 4;
+    if (o + 3 >= len)
+      return false;
+    img.src[i] = img_rgb(ib(o + 2), ib(o + 1), ib(o));
   }
   const unsigned d = img_scale(w, h, false);
   if (!d)
@@ -4423,13 +4415,13 @@ SIZE_OPT static bool img_bmp(void) {
   img.h0 = h;
   img_size((w + d - 1) / d, (h + d - 1) / d);
   for (unsigned y = 0; y < img.sh; y++) {
-    const unsigned sy = y * d, row = top ? sy : (unsigned)h - 1 - sy, base = off + row * stride;
+    const unsigned sy = y * d, row = bi.top ? sy : h - 1 - sy, base = off + row * stride;
     for (unsigned x = 0; x < img.sw; x++) {
       const unsigned sx = x * d;
       unsigned c;
       if (bpp == 24 || bpp == 32) {
         const unsigned o = base + sx * (bpp / 8);
-        c = img_rgb(ib(o + 2), ib(o + 1), ib(o));
+        c = img_rgb(ib(o + bi.ro), ib(o + bi.go), ib(o + bi.bo));
       } else {
         const unsigned bit = sx * bpp, v = ib(base + bit / 8);
         c = img.src[(v >> (8 - bpp - (bit & 7))) & ((1U << bpp) - 1)];

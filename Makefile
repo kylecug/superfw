@@ -88,6 +88,10 @@ CFLAGS=-O2 -ggdb \
        -DCUSTOM_VERSION=$(CUSTOM_VERSION) -DCUSTOM_NAME="\"$(CUSTOM_NAME)\"" \
        -Wall -Isrc -I. -mthumb -flto -flto-partition=none \
        -fno-ipa-ra
+# -fno-ipa-ra: added together with the rounded UI / V-blank key capture (commit 568d275) with no
+# reason written down. It stops GCC from using what it knows about a callee's register use, which
+# works around code that clobbers registers behind the compiler's back (asm, IRQ paths). Removing it
+# needs a test on the hardware: keep it until the cause is found.
 
 
 INGAME_CFLAGS=-Os -ggdb \
@@ -128,6 +132,7 @@ DIRECTSAVEFILES=src/directsaver.S \
 MENUFILES=src/ingame.S \
           src/ingame_menu.c \
           src/txtview.c \
+          src/imgutil.c \
           src/cimpl.c \
           src/fonts/font_render.c \
           src/save.c \
@@ -152,6 +157,7 @@ INFILES=src/gba_ewram_crt0.S \
         src/patches.S \
         src/menu.c \
         src/txtview.c \
+        src/imgutil.c \
         src/tjpgd/tjpgd.c \
         src/recent.c \
         src/cheats.c \
