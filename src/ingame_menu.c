@@ -1882,7 +1882,9 @@ static void setup_menu_palette(void) {
 
 void setup_video_frame() {
   // Setup video mode
-  REG_DISPCNT = 0x1444;   // Mode 4, BG2 + OBJs
+  // Mode 4, the layers stay off (backdrop only) until the first menu frame is ready: the game's
+  // VRAM would show as garbage meanwhile. BG2 + OBJs are enabled when flipping.
+  REG_DISPCNT = 0x0044;
   REG_BGxCNT(2) = 0x80;   // 256 color mode
   REG_BLDCNT = 0x1F40;    // Blending enabled (2nd target = all)
   REG_BLDALPHA = 0x0808;  // 50% alpha
@@ -1897,6 +1899,7 @@ void setup_video_frame() {
   REG_BG2Y = 0;
 
   setup_menu_palette();
+  MEM_PALETTE[0] = ingame_menu_palette[1];     // Backdrop: the menu background
 
   // Initialize OAM (to display a selection bar)
   fast_mem_clr_256((uint16_t*)MEM_OAM, 0, 1024);
@@ -1938,7 +1941,7 @@ void ingame_menu_blocked(uint32_t *use_cheats_hook) {
   // Wait for VBlank (with some leeway)
   while ((REG_VCOUNT & ~7) != 160);
   // Display frame 1, just rendered
-  REG_DISPCNT = (REG_DISPCNT | 0x10);
+  REG_DISPCNT = (REG_DISPCNT | 0x1410);
 
   // Wait for the user to press any button
   uint16_t pk = 0xFFFF;
@@ -2141,7 +2144,7 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
     MEM_OAM[15*4+0] = 0x0200;                    // Unused piece: hidden
 
     // Flip frame
-    REG_DISPCNT = (REG_DISPCNT & ~0x10) | (framen << 4);
+    REG_DISPCNT = (REG_DISPCNT & ~0x10) | 0x1400 | (framen << 4);
 
     if (pt_pending) {
       pt_pending = false;
