@@ -5329,8 +5329,11 @@ static void menu_render_tiles(unsigned fcnt) {
     tl_regs.win1h = 0;
     tl_regs.win1v = 0;
   }
-  tl_regs.winin = (fade_level ? 0x3B : 0x1B) | (0x3F << 8);
-  tl_regs.winout = list_on ? 0x2B : 0x3F;      // Outside of the viewport: no list, no sprites
+  // While the START window slides (overlay scrolled), the overlay only shows in window 0: its
+  // bottom rows would wrap around to the top of the screen otherwise.
+  const unsigned ovl_off = ovl_dy ? 0x01 : 0;
+  tl_regs.winin = (fade_level ? 0x3B : 0x1B) | ((0x3F & ~ovl_off) << 8);
+  tl_regs.winout = (list_on ? 0x2B : 0x3F) & ~ovl_off;      // Outside of the viewport: no list, no sprites
 
   tile_commit();
 }
