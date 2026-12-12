@@ -30,11 +30,25 @@ jobs:
         run: |
           cp res/patches.db patches.db
       - name: Build firmware
+        shell: bash
         run: |
           make BOARD=${{ matrix.board }} clean
-          make BOARD=${{ matrix.board }} COMPRESSION_RATIO=10
+          make BOARD=${{ matrix.board }} COMPRESSION_RATIO=10 2>&1 | tee build.log
           mv superfw.gba superfw-${{ matrix.board }}.fw
           cp superfw.dldi.payload superfw-${{ matrix.board }}.dldi
+      - name: Report memory use
+        shell: bash
+        run: |
+          # The linker prints how full each memory region is (--print-memory-usage); EWRAM is tight
+          # (the reader, image viewer and fonts share it), so show it on the run page and warn early.
+          {
+            echo '### Memory use'
+            echo '```'
+            grep -E '^ *Memory region|^ *[A-Za-z_]+: +[0-9].*%$' build.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          awk '/^ *[A-Za-z_]+: +[0-9]+(\.[0-9]+)? *[KMG]?B/ { p = $NF; sub("%", "", p);
+               if (p + 0 >= 95) printf "::warning::Memory region %s is %s full\n", $1, $NF }' build.log
       - name: Upload firmware release
         uses: actions/upload-artifact@v4
         with:
