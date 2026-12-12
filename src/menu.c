@@ -611,6 +611,10 @@ static unsigned tobjnum;
 static int list_sp;               // List scroll (pixels): content line list_vy0 + list_sp is at the top
 static bool list_on;              // The list layer is shown in this frame
 static int list_vy0, list_vy1;    // List viewport (screen lines)
+// Window and blending registers of the tile mode, written at V-blank with the rest (menu_flip)
+static struct {
+  uint16_t win0h, win0v, win1h, win1v, winin, winout, bldcnt, bldalpha, bldy;
+} tl_regs;
 static uint8_t ovl_mosaic;        // Frames left of the pop-up mosaic intro
 #define OVL_MOSAIC_FRAMES  8
 static int list_vx1;              // and where the list ends on the right (the info panel follows)
@@ -3633,8 +3637,10 @@ static void tl_pal_sync(void) {
   for (unsigned i = 0; i < 5; i++)                  // Background: towards the bars color
     b[TL_NIB_BGGRAD + i] = mix555(bg, fg, i * 5 / 4);
   b[TL_NIB_EDGE] = mix555(fg, 0, 3);
-  for (unsigned i = 0; i < 4; i++)                  // Bars: lit from the top
-    b[TL_NIB_GLOSS + i] = mix555(fg, 0x7FFF, (3 - i) * 3);
+  // Bars: lit from the top (softer on the dark themes, the text there is light too)
+  const bool dark = (bg & 31) + ((bg >> 5) & 31) + ((bg >> 10) & 31) < 45;
+  for (unsigned i = 0; i < 4; i++)
+    b[TL_NIB_GLOSS + i] = mix555(fg, 0x7FFF, (3 - i) * (dark ? 1 : 3));
   MEM_PALETTE[256 + OPAL_BAR_HL] = mix555(sel, 0x7FFF, 8);
   MEM_PALETTE[256 + OPAL_BAR_1] = mix555(sel, 0x7FFF, 4);
   MEM_PALETTE[256 + OPAL_BAR_2] = mix555(sel, 0x7FFF, 2);
@@ -3691,24 +3697,24 @@ static void update_effects(void) {
     if (fade_level) {
       render_busy = true;
       fade_level = fade_level > anim_frames ? fade_level - anim_frames : 0;
-      REG_BLDCNT = 0x00FF;
-      REG_BLDY = fade_level;
+      tl_regs.bldcnt = 0x00FF;
+      tl_regs.bldy = fade_level;
     } else if (dim_level) {
-      REG_BLDCNT = 0x00FF;
-      REG_BLDY = dim_bldy[dim_level];
+      tl_regs.bldcnt = 0x00FF;
+      tl_regs.bldy = dim_bldy[dim_level];
     } else if (list_dx) {
       // The list fades in as it slides: BG2 blended over the page (BG1, backdrop).
       const int d = list_dx < 0 ? -list_dx : list_dx;
       const unsigned eva = 16 - MIN(d * 16 / LT_DIST, 12);
-      REG_BLDCNT = 0x0040 | 0x0004 | 0x0200 | 0x2000;
-      REG_BLDALPHA = eva | ((16 - eva) << 8);
-      REG_BLDY = 0;
+      tl_regs.bldcnt = 0x0040 | 0x0004 | 0x0200 | 0x2000;
+      tl_regs.bldalpha = eva | ((16 - eva) << 8);
+      tl_regs.bldy = 0;
     } else {
-      REG_BLDCNT = 0x1F40;
-      REG_BLDY = 0;
+      tl_regs.bldcnt = 0x1F40;
+      tl_regs.bldy = 0;
     }
     if (fade_level || dim_level || !list_dx)
-      REG_BLDALPHA = 0x0808;
+      tl_regs.bldalpha = 0x0808;
     MEM_PALETTE[256 + SEL_COLOR] = press_flash ? themes[menu_theme].hi_color : themes[menu_theme].hi_blend;
     MEM_PALETTE[SEL_COLOR] = press_flash ? themes[menu_theme].fg_color : themes[menu_theme].hi_color;
     tl_pal_sync();
@@ -5311,25 +5317,25 @@ static void menu_render_tiles(unsigned fcnt) {
   // there).
   wl = MAX(wl, 0); wt = MAX(wt, 0); wr = MIN(wr, SCREEN_WIDTH); wb = MIN(wb, SCREEN_HEIGHT);
   if (wr > wl && wb > wt) {
-    REG_WIN0H = (wl << 8) | wr;
-    REG_WIN0V = (wt << 8) | wb;
+    tl_regs.win0h = (wl << 8) | wr;
+    tl_regs.win0v = (wt << 8) | wb;
   } else if (list_on && list_dx && list_vx1 < SCREEN_WIDTH) {
     // No pop-up: while the list slides, window 0 keeps it off the info panel
-    REG_WIN0H = (list_vx1 << 8) | SCREEN_WIDTH;
-    REG_WIN0V = (list_vy0 << 8) | list_vy1;
+    tl_regs.win0h = (list_vx1 << 8) | SCREEN_WIDTH;
+    tl_regs.win0v = (list_vy0 << 8) | list_vy1;
   } else {
-    REG_WIN0H = 0;
-    REG_WIN0V = 0;
+    tl_regs.win0h = 0;
+    tl_regs.win0v = 0;
   }
   if (list_on) {
-    REG_WIN1H = (0 << 8) | SCREEN_WIDTH;
-    REG_WIN1V = (list_vy0 << 8) | list_vy1;
+    tl_regs.win1h = (0 << 8) | SCREEN_WIDTH;
+    tl_regs.win1v = (list_vy0 << 8) | list_vy1;
   } else {
-    REG_WIN1H = 0;
-    REG_WIN1V = 0;
+    tl_regs.win1h = 0;
+    tl_regs.win1v = 0;
   }
-  REG_WININ = (fade_level ? 0x3B : 0x1B) | (0x3F << 8);
-  REG_WINOUT = list_on ? 0x2B : 0x3F;      // Outside of the viewport: no list, no sprites
+  tl_regs.winin = (fade_level ? 0x3B : 0x1B) | (0x3F << 8);
+  tl_regs.winout = list_on ? 0x2B : 0x3F;      // Outside of the viewport: no list, no sprites
 
   tile_commit();
 }
@@ -5463,6 +5469,15 @@ void menu_flip() {
     REG_BGxVOFS(2) = list_sp & 0x1FF;
     REG_BGxHOFS(2) = (unsigned)(-list_dx) & 0x1FF;
     REG_BGxVOFS(0) = (unsigned)(-ovl_dy) & 0x1FF;
+    REG_WIN0H = tl_regs.win0h;
+    REG_WIN0V = tl_regs.win0v;
+    REG_WIN1H = tl_regs.win1h;
+    REG_WIN1V = tl_regs.win1v;
+    REG_WININ = tl_regs.winin;
+    REG_WINOUT = tl_regs.winout;
+    REG_BLDCNT = tl_regs.bldcnt;
+    REG_BLDALPHA = tl_regs.bldalpha;
+    REG_BLDY = tl_regs.bldy;
     static const uint8_t mos_lut[OVL_MOSAIC_FRAMES + 1] = { 0, 1, 1, 2, 2, 3, 4, 5, 6 };
     const unsigned m = mos_lut[ovl_mosaic];
     REG_MOSAIC = m | (m << 4);
