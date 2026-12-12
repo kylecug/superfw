@@ -58,7 +58,8 @@ void img_pos_save(const char *dir, uint32_t idx);
 uint32_t txt_cfg_load(void);
 void txt_cfg_save(uint32_t v);
 
-// Play time per game, kept in /.superfw/playtime.bin. The key is the ROM path without its extension
+// Play time per game, kept in /.superfw/playtime.bin (updated in place, one record at a time; when
+// all 512 records are in use a new game takes the place of the least played one). The key is the ROM path without its extension
 // (the in-game menu knows the path of the .txt guide next to the ROM, same name).
 uint32_t playtime_key(const char *path);
 uint32_t playtime_get(uint32_t key);

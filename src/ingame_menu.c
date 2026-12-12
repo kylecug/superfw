@@ -2011,11 +2011,14 @@ void ingame_menu_loop(uint32_t *use_cheats_hook) {
   // frames left over stay in the counter). The file is updated once the first frame of the menu
   // is on screen: the card access takes a moment, and until then the screen shows the game VRAM
   // as a bitmap (garbage).
+  // The GBA shows 59.73 frames a second (not 60): 597 frames are 10 seconds. The frames left over
+  // stay in the counter.
   const uint32_t pt_frames = fiq_frames_swap(0);
-  uint32_t pt_secs = pt_frames / 60;
-  fiq_frames_swap(pt_frames - pt_secs * 60);
-  if (pt_secs > 30 * 24 * 3600)
-    pt_secs = 0;           // (not a sane count: the counter was not set)
+  uint32_t pt_secs = 0;
+  if (pt_frames <= 30 * 24 * 3600 * 60) {
+    pt_secs = pt_frames * 10 / 597;
+    fiq_frames_swap(pt_frames - pt_secs * 597 / 10);
+  }                        // (else not a sane count: the counter was not set)
   bool pt_pending = guide_file[0] != 0;
 
   uint16_t pk = 0xFFFF;    // Ensure we capture keys completely (avoid bouncing).

@@ -271,8 +271,12 @@ void txt_cfg_save(uint32_t v) {
   txt_file_save(TXTCFG_FILE, &v, sizeof(v));
 }
 
+// Play time per game: a table of (key, seconds) records. It is read a few records at a time (the
+// in-game menu runs on a small stack) and updated in place, one record per write: the file is
+// never truncated, so a power off can at worst lose the record being written.
 #define PLAYTIME_FILE    "/.superfw/playtime.bin"
 #define PLAYTIME_RECS    512
+#define PLAYTIME_CHUNK   32
 
 typedef struct {
   uint32_t key, secs;
@@ -292,47 +296,63 @@ uint32_t playtime_key(const char *path) {
   return txt_path_hash(tmp);
 }
 
-static unsigned playtime_read(t_playtime *tbl) {
-  FIL fd;
-  UINT rd = 0;
-  if (FR_OK != f_open(&fd, PLAYTIME_FILE, FA_READ))
-    return 0;
-  if (FR_OK != f_read(&fd, tbl, PLAYTIME_RECS * sizeof(t_playtime), &rd))
-    rd = 0;
-  f_close(&fd);
-  return rd / sizeof(t_playtime);
+// Looks for key in the open file. Returns its record number (or -1) and its seconds, the number of
+// records and the record with the least play time (the one that goes when the table is full).
+static int playtime_find(FIL *fd, uint32_t key, uint32_t *secs, unsigned *nrec, unsigned *least) {
+  t_playtime buf[PLAYTIME_CHUNK];
+  unsigned n = 0, lidx = 0;
+  uint32_t lsecs = ~0U;
+  int found = -1;
+  while (n < PLAYTIME_RECS) {
+    UINT rd = 0;
+    if (FR_OK != f_read(fd, buf, sizeof(buf), &rd) || rd < sizeof(t_playtime))
+      break;
+    const unsigned cnt = MIN(rd / sizeof(t_playtime), PLAYTIME_RECS - n);
+    for (unsigned i = 0; i < cnt; i++, n++) {
+      if (found < 0 && buf[i].key == key) {
+        found = n;
+        *secs = buf[i].secs;
+      }
+      if (buf[i].secs < lsecs) {
+        lsecs = buf[i].secs;
+        lidx = n;
+      }
+    }
+    if (rd < sizeof(buf))
+      break;
+  }
+  *nrec = n;
+  *least = lidx;
+  return found;
 }
 
 uint32_t playtime_get(uint32_t key) {
-  t_playtime tbl[PLAYTIME_RECS];
-  const unsigned n = playtime_read(tbl);
-  for (unsigned i = 0; i < n; i++)
-    if (tbl[i].key == key)
-      return tbl[i].secs;
-  return 0;
+  FIL fd;
+  if (FR_OK != f_open(&fd, PLAYTIME_FILE, FA_READ))
+    return 0;
+  uint32_t secs = 0;
+  unsigned n, least;
+  if (playtime_find(&fd, key, &secs, &n, &least) < 0)
+    secs = 0;
+  f_close(&fd);
+  return secs;
 }
 
 uint32_t playtime_add(uint32_t key, uint32_t secs) {
-  t_playtime tbl[PLAYTIME_RECS];
-  unsigned n = playtime_read(tbl), i = 0;
-  while (i < n && tbl[i].key != key)
-    i++;
-  if (i == n) {
-    if (n == PLAYTIME_RECS)
-      i = n - 1;            // (full: the last one goes)
-    else
-      n++;
-    tbl[i].key = key;
-    tbl[i].secs = 0;
-  }
-  tbl[i].secs += secs;
-  if (secs) {
-    FIL fd;
-    if (FR_OK == f_open(&fd, PLAYTIME_FILE, FA_WRITE | FA_CREATE_ALWAYS)) {
-      UINT wr;
-      f_write(&fd, tbl, n * sizeof(t_playtime), &wr);
-      f_close(&fd);
-    }
-  }
-  return tbl[i].secs;
+  FIL fd;
+  if (!secs)
+    return playtime_get(key);
+  if (FR_OK != f_open(&fd, PLAYTIME_FILE, FA_READ | FA_WRITE | FA_OPEN_ALWAYS))
+    return secs;
+  t_playtime rec = { key, 0 };
+  unsigned n, least;
+  int idx = playtime_find(&fd, key, &rec.secs, &n, &least);
+  if (idx < 0)
+    idx = n < PLAYTIME_RECS ? n : least;      // New game: at the end, or over the least played one
+  rec.secs += secs;
+  UINT wr;
+  if (FR_OK == f_lseek(&fd, idx * sizeof(t_playtime)))
+    f_write(&fd, &rec, sizeof(rec), &wr);
+  f_close(&fd);
+  return rec.secs;
 }
