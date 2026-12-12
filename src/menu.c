@@ -616,6 +616,7 @@ typedef struct {
   t_rentry rentries[RECENT_MAXFN_CNT];
   t_reg_entry_max nordata;
   uint32_t tl_stage[TL_STAGE * TL_STAGE_BYTES / 4];    // Strips the tile renderer copies at the V-blank
+  uint32_t txt_cv[120 * 1024 / 4];                     // The lines of the text reader (CV_BYTES)
 } t_sdram_state;
 
 _Static_assert (sizeof(t_sdram_state) <= 14.5*1024*1024, "scratch SDRAM doesn't exceed 14.5MB");
@@ -1491,6 +1492,27 @@ static struct {
   uint8_t rot, space, theme, full, hint;
 } txt_pc;
 
+// Canvas of the smooth scrolling (see "Smooth scrolling of the reader")
+#define CV_BYTES   (120 * 1024)
+#define CV_NOFF    96               // Line starts kept (ring)
+#define CV_K0      0x10000          // Virtual line numbers start there (the Y stay positive)
+#define cv_mem     ((volatile uint8_t*)sdr_state->txt_cv)
+static struct {
+  bool ok;
+  uint8_t rot, space, theme, full, bg, fg;
+  bool horiz;            // Turned page: the text scrolls along the screen X
+  int sig;               // +1: the screen coordinate grows with the virtual Y, -1: against it
+  int cap;               // Canvas positions along the scroll axis (rows, or bytes of a lane)
+  int A, R, ua, rh, rows, tw, pw;
+  int k0, k1;            // Lines [k0, k1) are drawn on the canvas
+  int ktop;              // First line of the page
+  t_anim pos;            // Virtual Y shown at the top of the page, 1/16 pixels
+  unsigned gen;          // Changes whenever the canvas starts anew
+  uint32_t off[CV_NOFF]; // Start of line k at off[k % CV_NOFF], for k in [k0, k1]
+} cv __attribute__((section(".ewram")));
+static struct { unsigned gen, pct; int y; uint32_t bars; } cv_buf[2] __attribute__((section(".ewram")));   // What each frame buffer shows
+
+
 // Bookmarks of the current file
 #define TXT_NMARKS      8
 #define TXTMARKS_FILE   "/.superfw/txtmarks.bin"
@@ -1684,6 +1706,7 @@ SIZE_OPT static void text_open(const char *fn) {
   txt_saved = pos;
   txt_nchap = -1;               // (chapters are looked for when asked)
   txt_pc.ok = false;
+  cv.ok = false;
   tmenu.open = false;
   txt_autot = frame_count;
   spop.pop_num = POPUP_TEXT;
@@ -4267,6 +4290,12 @@ static void put_span(volatile uint8_t *frame, int fy, int fx, const uint8_t *px,
     fx++;
     i++;
   }
+  if (!((uintptr_t)&px[i] & 1) && n - i >= 8) {      // (same alignment: the DMA copies the bulk)
+    const int h = (n - i) >> 1;
+    dma_memcpy16(&row[fx >> 1], &px[i], h);
+    i += 2 * h;
+    fx += 2 * h;
+  }
   for (; i + 1 < n; i += 2, fx += 2)
     row[fx >> 1] = px[i] | (px[i + 1] << 8);
   if (i < n)
@@ -4379,6 +4408,205 @@ static void txl_end(volatile uint8_t *frame, int ly, int x0, int x1) {
         put_span(frame, c, SCREEN_WIDTH - (ly + r1), px, m);
       else
         put_span(frame, SCREEN_HEIGHT - 1 - c, ly + r0, px, m);
+    }
+  }
+}
+
+// ---- Smooth scrolling of the reader --------------------------------------------------------------
+// The lines of the text are drawn once into a canvas in the SDRAM, already turned the way the
+// screen shows them (a band of txt_rh() positions along the scroll axis per line), and every frame
+// shows a window of it: a line or a page then glides into place instead of jumping, and the frames
+// in between only cost a copy. The canvas holds the page, the next one and the previous one (drawn
+// a line or two per frame while nothing moves, so a page turn starts right away).
+// Positions along the scroll axis are "virtual Y": line k covers [k * rh, (k + 1) * rh).
+static inline uint32_t *cv_offp(int k) { return &cv.off[(unsigned)k % CV_NOFF]; }
+
+// Canvas position of virtual Y
+static inline int cv_vpos(int y) {
+  const int m = y % cv.cap;
+  return cv.sig > 0 ? m : cv.cap - 1 - m;
+}
+
+// Writes n bytes to a lane of the canvas from position v on (no wrap; b has the alignment of v).
+// SDRAM: 16 bit writes, the odd ends keep the byte next to them.
+static void cv_lane_put(volatile uint8_t *lane, int v, const uint8_t *b, int n) {
+  if (v & 1) {
+    volatile uint16_t *h = (volatile uint16_t*)&lane[v - 1];
+    *h = (*h & 0x00FF) | (*b << 8);
+    v++; b++; n--;
+  }
+  if (n >= 2)
+    dma_memcpy16(&lane[v], b, n / 2);
+  if (n & 1) {
+    volatile uint16_t *h = (volatile uint16_t*)&lane[v + n - 1];
+    *h = (*h & 0xFF00) | b[n - 1];
+  }
+}
+
+// Draws line k (the text at off) on the canvas, returns where the next line starts.
+SIZE_OPT static uint32_t cv_draw_line(int k, uint32_t off) {
+  char line[TXT_LINE_MAX];
+  txt_mem(true);
+  const uint32_t next = off < txt.len ? txt_line(&txt_src, off, cv.tw, line) : txt.len;
+  txt_mem(false);
+  if (off >= txt.len)
+    line[0] = 0;
+  txl_begin(cv.bg);
+  txl_put(line, TXT_X, cv.tw, cv.fg);
+
+  // Buffer row of each row of the band (NULL: page color)
+  const int rh = cv.rh, b0 = (16 - lay.rowh) / 2;
+  const int dy = rh > lay.rowh ? (rh - lay.rowh) / 2 : 0;
+  const uint8_t *src[24];
+  for (int j = 0; j < rh && j < 24; j++) {
+    const int r = j - dy + lay.cell_dy;
+    src[j] = (r >= b0 && r < b0 + (int)lay.rowh) ? &txt_lbuf[r * cv.pw] : NULL;
+  }
+  const int y0 = k * rh;
+  if (!cv.horiz) {
+    uint8_t tmp[SCREEN_WIDTH] __attribute__((aligned(4)));
+    for (int j = 0; j < rh; j++) {
+      volatile uint8_t *d = &cv_mem[cv_vpos(y0 + j) * SCREEN_WIDTH];
+      if (!src[j])
+        dma_memset16(d, dup8(cv.bg), SCREEN_WIDTH / 2);
+      else if (cv.rot == 0)
+        dma_memcpy16(d, src[j], SCREEN_WIDTH / 2);
+      else {
+        for (int x = 0; x < SCREEN_WIDTH; x += 2) {     // (VRAM: halfword reads)
+          const unsigned h = *(const volatile uint16_t*)&src[j][x];
+          tmp[SCREEN_WIDTH - 1 - x] = h & 0xFF;
+          tmp[SCREEN_WIDTH - 2 - x] = h >> 8;
+        }
+        dma_memcpy16(d, tmp, SCREEN_WIDTH / 2);
+      }
+    }
+  } else {
+    // Each screen row is a lane; the band is rh bytes of it (in canvas order). The bytes of a lane
+    // are put together first (at the alignment of the lane), then copied with one DMA.
+    const int v0 = cv.sig > 0 ? cv_vpos(y0) : cv_vpos(y0 + rh - 1);
+    const int n1 = MIN(rh, cv.cap - v0), n2 = rh - n1;      // (the band can wrap)
+    uint16_t hb[16];
+    uint8_t *b = (uint8_t*)hb + (v0 & 1);
+    for (int y = 0; y < SCREEN_HEIGHT; y++) {
+      const int lx = cv.rot == 1 ? y : SCREEN_HEIGHT - 1 - y;
+      const int hx = lx & ~1, sh = (lx & 1) * 8;
+      for (int j = 0; j < rh; j++) {
+        const uint8_t px = src[j] ? (*(const volatile uint16_t*)&src[j][hx] >> sh) & 0xFF : cv.bg;
+        b[cv.sig > 0 ? j : rh - 1 - j] = px;
+      }
+      volatile uint8_t *lane = &cv_mem[y * cv.cap];
+      cv_lane_put(lane, v0, b, n1);
+      if (n2)
+        cv_lane_put(lane, 0, b + n1, n2);
+    }
+  }
+  return next;
+}
+
+// Starts the canvas anew with the page at top.
+static void cv_reset(uint32_t top) {
+  cv.k0 = cv.k1 = cv.ktop = CV_K0;
+  *cv_offp(CV_K0) = top;
+  anim_snap(&cv.pos, CV_K0 * cv.rh * 16);
+  cv.gen++;
+}
+
+// Lines the canvas can hold
+static inline int cv_maxlines(void) {
+  return MIN(cv.cap / cv.rh - 1, CV_NOFF - 2);
+}
+
+// Draws one more line after the last one (false: none can be drawn without dropping line keep).
+static bool cv_grow_fwd(int keep) {
+  if (cv.k1 - cv.k0 >= cv_maxlines()) {
+    if (cv.k0 >= keep)
+      return false;
+    cv.k0++;
+  }
+  *cv_offp(cv.k1 + 1) = cv_draw_line(cv.k1, *cv_offp(cv.k1));
+  cv.k1++;
+  return true;
+}
+
+// Draws the line before the first one (false: the text starts there, or line keep would go).
+static bool cv_grow_back(int keep) {
+  const uint32_t o = *cv_offp(cv.k0);
+  if (o <= txt.start)
+    return false;
+  if (cv.k1 - cv.k0 >= cv_maxlines()) {
+    if (cv.k1 <= keep + 1)
+      return false;
+    cv.k1--;
+  }
+  txt_mem(true);
+  const uint32_t p = MAX(txt.start, txt_prev_line(&txt_src, o, cv.tw));
+  txt_mem(false);
+  cv.k0--;
+  *cv_offp(cv.k0) = p;
+  cv_draw_line(cv.k0, p);
+  return true;
+}
+
+// Writes n halfwords made of the high byte of each halfword of s and the low byte of the next one
+// (a copy of bytes that start at an odd address to an even one). From IWRAM in ARM mode: it copies
+// the whole page whenever a turned page comes to rest at an odd position.
+ARM_CODE IWRAM_CODE NOINLINE
+static void cv_copy_odd(volatile uint16_t *d, const volatile uint16_t *s, int n) {
+  unsigned prev = *s++;
+  for (; n >= 2; n -= 2) {
+    const unsigned a = *s++, b = *s++;
+    *d++ = (prev >> 8) | (a << 8);
+    *d++ = (a >> 8) | (b << 8);
+    prev = b;
+  }
+  if (n)
+    *d = (prev >> 8) | (*s << 8);
+}
+
+// Copies n bytes of a lane to a screen row (any alignment). VRAM and SDRAM: 16 bit writes.
+static void cv_run(volatile uint8_t *row, int x, const volatile uint8_t *s, int n) {
+  if (((uintptr_t)s ^ (uintptr_t)x) & 1) {
+    // (different alignment, only when a move ends at an odd position: the bytes get shifted)
+    if (x & 1) {
+      volatile uint16_t *h = (volatile uint16_t*)&row[x & ~1];
+      *h = (*h & 0x00FF) | (*s << 8);
+      x++; s++; n--;
+    }
+    if (n >= 2)
+      cv_copy_odd((volatile uint16_t*)&row[x], (const volatile uint16_t*)(s - 1), n / 2);
+    if (n & 1) {
+      volatile uint16_t *h = (volatile uint16_t*)&row[x + n - 1];
+      *h = (*h & 0xFF00) | s[n - 1];
+    }
+    return;
+  }
+  if (x & 1) {
+    volatile uint16_t *h = (volatile uint16_t*)&row[x & ~1];
+    *h = (*h & 0x00FF) | (*s << 8);
+    x++; s++; n--;
+  }
+  if (n >= 2)
+    dma_memcpy16(&row[x], (const void*)s, n / 2);
+  if (n & 1) {
+    volatile uint16_t *h = (volatile uint16_t*)&row[x + n - 1];
+    *h = (*h & 0xFF00) | s[n - 1];
+  }
+}
+
+// Shows the window of the canvas that starts at virtual Y y on the page.
+static void cv_show(volatile uint8_t *frame, int y) {
+  const int ws = cv.sig > 0 ? cv_vpos(y) : cv_vpos(y + cv.R - 1);
+  const int n1 = MIN(cv.R, cv.cap - ws), n2 = cv.R - n1;
+  if (!cv.horiz) {
+    dma_memcpy32(&frame[cv.ua * SCREEN_WIDTH], (const void*)&cv_mem[ws * SCREEN_WIDTH], n1 * SCREEN_WIDTH / 4);
+    if (n2)
+      dma_memcpy32(&frame[(cv.ua + n1) * SCREEN_WIDTH], (const void*)cv_mem, n2 * SCREEN_WIDTH / 4);
+  } else {
+    for (int r = 0; r < SCREEN_HEIGHT; r++) {
+      const volatile uint8_t *lane = &cv_mem[r * cv.cap];
+      cv_run(&frame[r * SCREEN_WIDTH], cv.ua, &lane[ws], n1);
+      if (n2)
+        cv_run(&frame[r * SCREEN_WIDTH], cv.ua + n1, lane, n2);
     }
   }
 }
@@ -5100,68 +5328,110 @@ static void render_text_popup(volatile uint8_t *frame) {
   const unsigned pw = txt_pw(), ph = txt_ph(), fh = txt_fh(), rh = txt_rh();
   txt_colors();
 
-  // With the menu open the page stays the same: copy it back instead of drawing it again
+  // The canvas starts anew when the layout or the colors change
+  const unsigned rows = txt_rows(), A = txt_y0();
+  if (!cv.ok || cv.rot != txt_rot || cv.space != txt_space || cv.theme != txt_theme ||
+      cv.full != txt_full || cv.bg != c_bg || cv.fg != c_txt || cv.rh != (int)rh || cv.rows != (int)rows) {
+    cv.ok = true;
+    cv.rot = txt_rot;
+    cv.space = txt_space;
+    cv.theme = txt_theme;
+    cv.full = txt_full;
+    cv.bg = c_bg;
+    cv.fg = c_txt;
+    cv.horiz = txt_rot & 1;
+    cv.sig = (txt_rot == 0 || txt_rot == 3) ? 1 : -1;
+    cv.cap = cv.horiz ? CV_BYTES / SCREEN_HEIGHT : CV_BYTES / SCREEN_WIDTH;
+    cv.rh = rh;
+    cv.rows = rows;
+    cv.tw = txt_tw();
+    cv.pw = pw;
+    cv.A = A;
+    cv.R = rows * rh;
+    const int ext = (int)(ph - fh);                     // (the text area ends at the key hints)
+    cv.R = MIN(cv.R, ext - (int)A);
+    cv.ua = cv.sig > 0 ? (int)A : (int)(cv.horiz ? SCREEN_WIDTH : SCREEN_HEIGHT) - (int)A - cv.R;
+    cv_reset(txt.top);
+    cv_buf[0].gen = cv_buf[1].gen = 0;
+    cv_buf[0].bars = cv_buf[1].bars = 0;
+  }
+
+  // Where the page is now on the canvas (a line or a page away: it glides there)
+  int k = cv.k0;
+  while (k <= cv.k1 && *cv_offp(k) != txt.top)
+    k++;
+  if (k > cv.k1)
+    cv_reset(txt.top);
+  else
+    cv.ktop = k;
+  anim_to(&cv.pos, cv.ktop * cv.rh * 16);
+  anim_step(&cv.pos);
+
+  // The lines shown in this frame and the page (for txt.next) must be there
+  int y = (cv.pos.cur + 8) >> 4;
+  if (cv.horiz && cv.pos.cur != cv.pos.tgt) {
+    // (while it moves, keep the canvas and the screen on the same byte alignment: fast copies)
+    const int ws = cv.sig > 0 ? cv_vpos(y) : cv_vpos(y + cv.R - 1);
+    if ((ws ^ cv.ua) & 1)
+      y += (cv.pos.tgt > cv.pos.cur) ? 1 : -1;
+  }
+  const int kv0 = MIN(y / cv.rh, cv.ktop), kv1 = MAX((y + cv.R + cv.rh - 1) / cv.rh, cv.ktop + (int)rows) + 1;
+  while (cv.k1 < kv1 && cv_grow_fwd(kv0)) ;
+  while (cv.k0 > kv0 && cv_grow_back(kv1)) ;
+  txt.next = *cv_offp(MIN(cv.ktop + (int)rows, cv.k1));
+
+  // While nothing moves, draw the next page and the previous one ahead (a line per frame)
+  if (cv.pos.cur == cv.pos.tgt && !tmenu.open) {
+    const int keep0 = cv.ktop - (int)rows, keep1 = cv.ktop + 2 * (int)rows + 1;
+    if (cv.k1 < keep1 && *cv_offp(cv.k1) < txt.len && cv_grow_fwd(cv.ktop))
+      render_busy = true;
+    else if (cv.k0 > keep0 && cv_grow_back(cv.ktop + (int)rows + 1))
+      render_busy = true;
+  }
+
+  // The bars and the margins (only when they change: each frame buffer remembers what it shows)
   const uint8_t hint = tmenu.open && tmenu.view == 2;
-  if (tmenu.open && txt_pc.ok && txt_pc.top == txt.top && txt_pc.rot == txt_rot &&
-      txt_pc.space == txt_space && txt_pc.theme == txt_theme && txt_pc.full == txt_full &&
-      txt_pc.hint == hint) {
-    txt_mem(true);
-    dma_memcpy16(frame, (const void*)TXT_PAGE, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
-    txt_mem(false);
+  const unsigned pct = txt_pct(txt.top);
+  const uint32_t bars = 1 + (hint | (cv.gen << 1));
+  const bool full = cv_buf[framen].bars != bars;
+  if (full) {
+    dma_memset16(&frame[0], dup8(c_bg), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
+    cv_buf[framen].gen = 0;
+  }
+  if (!txt_full && (full || cv_buf[framen].pct != pct)) {
+    {
+      char info[24];
+      npf_snprintf(info, sizeof(info), "%s  %u%%", encs[txt.enc & 3], pct);
+      const unsigned iw = font_width(info);
+      txt_rect(frame, 0, 0, pw, 16, c_bar);
+      txl_begin(c_bar);
+      txl_put(file_basename(txt.path), TXT_X, pw - 3 * TXT_X - iw, c_txt);
+      txl_put(info, pw - TXT_X - iw, iw, c_txt);
+      txl_end(frame, 0, 0, pw);
+
+    }
+    if (full) {
+      txt_rect(frame, 0, ph - fh, pw, fh, c_bar);
+      txl_begin(c_bar);
+      txl_put(msgs[lang_id][hint ? MSG_TXM_MHINT : MSG_TXT_HINT], TXT_X, cv.tw, c_txt);
+      txl_end(frame, ph - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, pw);
+    }
+  }
+  cv_buf[framen].bars = bars;
+  cv_buf[framen].pct = pct;
+
+  // The text
+  if (cv_buf[framen].gen != cv.gen || cv_buf[framen].y != y) {
+    cv_show(frame, y);
+    cv_buf[framen].gen = cv.gen;
+    cv_buf[framen].y = y;
+  }
+
+  // Things drawn on top of the page: this frame buffer has to be drawn again afterwards
+  if (tmenu.open || toast_msg || spop.alert_msg || spop.qpop.message)
+    cv_buf[framen].bars = 0;
+  if (tmenu.open)
     render_txt_menu(frame);
-    return;
-  }
-
-  dma_memset16(&frame[0], dup8(c_bg), SCREEN_WIDTH * SCREEN_HEIGHT / 2);
-
-  // Top bar
-  if (!txt_full) {
-    char info[24];
-    npf_snprintf(info, sizeof(info), "%s  %u%%", encs[txt.enc & 3], txt_pct(txt.top));
-    const unsigned iw = font_width(info);
-    txt_rect(frame, 0, 0, pw, 16, c_bar);
-    txl_begin(c_bar);
-    txl_put(file_basename(txt.path), TXT_X, pw - 3 * TXT_X - iw, c_txt);
-    txl_put(info, pw - TXT_X - iw, iw, c_txt);
-    txl_end(frame, 0, 0, pw);
-  }
-
-  // The text (taller rows keep the text in their middle)
-  char line[TXT_LINE_MAX];
-  unsigned p = txt.top;
-  const unsigned rows = txt_rows(), tw = txt_tw(), y0 = txt_y0();
-  const int dy = rh > lay.rowh ? (int)(rh - lay.rowh) / 2 : 0;
-  for (unsigned i = 0; i < rows && p < txt.len; i++) {
-    txt_mem(true);
-    p = txt_line(&txt_src, p, tw, line);
-    txt_mem(false);
-    txl_begin(c_bg);
-    txl_put(line, TXT_X, tw, c_txt);
-    txl_end(frame, y0 + i * rh + dy - lay.cell_dy, 0, pw);
-  }
-  txt.next = p;
-
-  // Key hints
-  if (!txt_full) {
-    txt_rect(frame, 0, ph - fh, pw, fh, c_bar);
-    txl_begin(c_bar);
-    txl_put(msgs[lang_id][hint ? MSG_TXM_MHINT : MSG_TXT_HINT], TXT_X, tw, c_txt);
-    txl_end(frame, ph - fh + (int)LIST_FOOTER_TXT_Y - (int)LIST_FOOTER_Y, 0, pw);
-  }
-
-  if (tmenu.open) {
-    txt_mem(true);
-    dma_memcpy16(TXT_PAGE, (const void*)frame, SCREEN_WIDTH * SCREEN_HEIGHT / 2);
-    txt_mem(false);
-    txt_pc.ok = true;
-    txt_pc.top = txt.top;
-    txt_pc.rot = txt_rot;
-    txt_pc.space = txt_space;
-    txt_pc.theme = txt_theme;
-    txt_pc.full = txt_full;
-    txt_pc.hint = hint;
-    render_txt_menu(frame);
-  }
 }
 
 // Pop-ups drawn as a window on top of the page (the page is dimmed around them).
@@ -5455,14 +5725,17 @@ void menu_render(unsigned fcnt) {
   pane_dir = 0;
   volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
 
-  // Render the tab menu on top (rows 0..15), highlighting the selected option
-  dma_memset16(&frame[0], dup8(FG_COLOR), SCREEN_WIDTH*16/2);
+  // (the reader and the picture viewer draw the whole screen, the reader only what changed)
+  if (!bitmap) {
+    // Render the tab menu on top (rows 0..15), highlighting the selected option
+    dma_memset16(&frame[0], dup8(FG_COLOR), SCREEN_WIDTH*16/2);
 
-  // Render the text tabs
-  render_tabbar(frame);
+    // Render the text tabs
+    render_tabbar(frame);
 
-  // Render the main area
-  dma_memset16(&frame[16*SCREEN_WIDTH], dup8(BG_COLOR), SCREEN_WIDTH*(SCREEN_HEIGHT-16) / 2);
+    // Render the main area
+    dma_memset16(&frame[16*SCREEN_WIDTH], dup8(BG_COLOR), SCREEN_WIDTH*(SCREEN_HEIGHT-16) / 2);
+  }
 
   const bool small_win = popup_is_window();    // (drawn on top of the page)
   const bool fullscreen = spop.pop_num && spop.pop_num != POPUP_SYSTEM && !small_win;
