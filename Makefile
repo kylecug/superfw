@@ -158,6 +158,7 @@ INFILES=src/gba_ewram_crt0.S \
         src/menu.c \
         src/txtview.c \
         src/imgutil.c \
+        src/txtchap.c \
         src/tjpgd/tjpgd.c \
         src/recent.c \
         src/cheats.c \
