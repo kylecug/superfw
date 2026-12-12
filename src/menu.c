@@ -682,21 +682,37 @@ NOINLINE int romsort(const void *a, const void *b) {
 }
 
 static void video_bitmap(void);
+static void draw_central_text(const char *t, volatile uint8_t *frame, unsigned x, unsigned y);
 #define DISPCNT_BITMAP   0x7444    // Mode 4, BG2, sprites (1D), windows 0 and 1
 
 static void loadrom_progress(unsigned done, unsigned total) {
-  // Draws and flips the buffer, do not care about vsync here
-  if (tilemode)
+  // Draws and flips the buffer, do not care about vsync here. Only redraws when the percentage
+  // changes (some callers report every few KB, a full redraw each time slows the load down).
+  static int last_pct = -1;
+  if (tilemode) {
     video_bitmap();
-  volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
+    last_pct = -1;
+  }
+  const unsigned pct = total ? MIN(done, total) * 100 / total : 100;   // (some callers overshoot)
+  if ((int)pct == last_pct)
+    return;
+  last_pct = pct;
 
-  // Render the full background to a solid color
+  volatile uint8_t *frame = &MEM_VRAM_U8[0xA000*framen];
   dma_memset16(&frame[0], dup8(BG_COLOR), SCREEN_WIDTH*SCREEN_HEIGHT/2);
 
-  // Render a simple progress bar
-  unsigned prog = total ? MIN(done, total) * 200 / total : 200;     // (some callers overshoot a bit)
-  for (unsigned i = 76; i < 84; i++)
-    dma_memset16(&frame[SCREEN_WIDTH * i + 20], dup8(FG_COLOR), prog/2);
+  // A card in the middle: the percentage over a pill shaped progress bar
+  const int pl = 40, pr = 200, pt = 54, pb = 106;
+  const int bl = 56, br = 184, bt = 86, bb = 96;
+  round_box(frame, pl, pr, pt, pb, FG_COLOR, HI_COLOR);
+  round_box(frame, bl, br, bt, bb, FG_COLOR, BG_COLOR);
+  const int w = (br - bl - 4) * pct / 100;     // The bar sits inside the track outline
+  if (w)
+    round_box(frame, bl + 2, bl + 2 + MAX(w, 8), bt + 2, bb - 2, SEL_COLOR, SEL_COLOR);
+
+  char tmp[8];
+  npf_snprintf(tmp, sizeof(tmp), "%u%%", pct);
+  draw_central_text(tmp, frame, SCREEN_WIDTH / 2, pt + 9);
 
   dma_memset16(MEM_OAM, 0, 256);  // Clear icons
 
